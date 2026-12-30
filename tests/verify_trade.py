@@ -311,6 +311,19 @@ def test_ladder_finds_the_best(_: Path) -> None:
     trade_plan.DEAD_STATS_PATH.unlink(missing_ok=True)
 
 
+def test_shipped_example_config_works(_: Path) -> None:
+    cat = catalog()
+    cfg = trade_plan.load_config(Path(pob_common.ROOT_DIR) / "trade_config.example.json", {}, cat)
+    gloves = {**ring_query(cat), "slotName": "Gloves", "category": "armour.gloves"}
+    a = {"character": {"level": 95}, "tradeQueries": [gloves], "slotContributions": [{"slotName": "Gloves", "mustReplace": {"dexterity": 27, "cold": 8}}]}
+    _, searches = trade_plan.run_searches(a, cfg, FakeClient([]), cat, {"ratesEx": RATES}, dry_run=True)
+    check({x["kind"] for x in searches} >= {"ladder", "craft"} and all(trade_plan.complexity(x["query"]) <= 100 for x in searches), f"{[x['kind'] for x in searches]}")
+    wanted = {cat.resolve("projectile levels"), cat.resolve("ignite magnitude")}
+    check(all(any({f["id"] for f in g["filters"]} == wanted for g in x["query"]["stats"]) for x in searches), "the config's own requirement must be in every query")
+    texts = [json.dumps(x["query"], sort_keys=True) for x in searches]
+    check(len(texts) == len(set(texts)), "the same query must not be sent twice")
+
+
 def test_open_modifiers(_: Path) -> None:
     def item(*tiers: str, **over: Any) -> dict[str, Any]:
         mods = [{"description": "x", "hash": f"stat.explicit.stat_{n}", "mods": [{"name": f"m{n}", "tier": t}]} for n, t in enumerate(tiers)]

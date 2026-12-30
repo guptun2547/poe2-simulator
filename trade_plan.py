@@ -543,6 +543,7 @@ def ladder_query(
     must = [_stat_entry(e, catalog, "require") for e in s.get("require") or []]
     if kind == "craft":
         must.append({"id": EMPTY_AFFIX, "value": {"min": 1}})
+    auto: list[dict[str, Any]] = []
     if kind == "paired":
         must.append({"id": next(w["id"] for w in tq["topWeights"] if w.get("hazard"))})
     asked = {f["id"] for f in must}
@@ -555,21 +556,26 @@ def ladder_query(
             lost = contribution.get("mustReplace") or {}
             easy = [k for k, v in lost.items() if v <= (cover.get(k) or {}).get("value", 0)]
             contribution = {**contribution, "mustReplace": {k: v for k, v in lost.items() if k != max(easy, key=lambda k: lost[k], default=None)}}
-        must += [f for f in keep_filters(contribution, catalog) if f["id"] not in asked]
+        auto = [f for f in keep_filters(contribution, catalog) if f["id"] not in asked]
     any_of = s.get("anyOf") or {}
-    fixed = [{"type": "and", "filters": must}] if must else []
+    fixed: list[dict[str, Any]] = []
     if any_of:
         fixed.append({"type": "count", "value": {"min": int(any_of.get("min") or 1)}, "filters": [_stat_entry(e, catalog, "anyOf") for e in any_of["stats"]]})
-    stats = stats[:6]
+    best, stats = stats[0]["id"], stats[:6]
     while True:
         chosen = [{"id": r["id"], **({"value": {"min": round(gain / r["unit"], 1)}} if gain else {})} for r in stats]
-        query["stats"] = [*fixed, {"type": "count", "value": {"min": count}, "filters": chosen}]
-        if complexity(query) <= limit or len(stats) <= count:
+        needed = [{"type": "and", "filters": must + auto}] if must + auto else []
+        query["stats"] = needed + fixed + ([{"type": "count", "value": {"min": min(count, len(stats))}, "filters": chosen}] if stats else [])
+        if complexity(query) <= limit:
             break
-        stats = stats[:-1]
-    if len(stats) < count or complexity(query) > limit:
-        return None
-    sort = {f"stat.{stats[0]['id']}": "desc"}
+        # The user's own requirements stay; what was added for them gives way, the weakest stat first
+        if stats:
+            stats = stats[:-1]
+        elif auto:
+            auto = auto[:-1]
+        else:
+            return None
+    sort = {f"stat.{best}": "desc"}
     excluded = [_stat_entry(e, catalog, "exclude")["id"] for e in s.get("exclude") or []]
     describe = describe_query(query, catalog, sort) + (f" | left out after reading: [{'; '.join(catalog.text[i] for i in excluded)}]" if excluded else "")
     return {"kind": kind, "query": query, "sort": sort, "describe": describe, "coarse": False, "excludeLocally": excluded, "stats": stats}
@@ -626,20 +632,21 @@ def run_ladder(
     for axis, count in steps:
         stats = ladder_stats(tq, s, catalog, axis, dead)
         count = min(count, len(stats))
-        if not count or (axis, count) in done:
+        if not count:
             continue
-        done.add((axis, count))
         # The step with the widest choice also takes items that lack what a rune can give back
         runes = kind == "craft" or (kind == "ladder" and (axis, count) == ("damagePct", 2))
         base = {"slotName": tq["slotName"], "kind": kind, "budgetEx": round(max_ex)}
         plan: dict[str, Any] | None = None
 
+        candidates = stats
+
         def build(gain: float) -> dict[str, Any]:
             nonlocal plan
-            plan = ladder_query(kind, s, tq, contribution, catalog, max_ex, min_ex, level, limit, stats, count, gain, runes)
+            plan = ladder_query(kind, s, tq, contribution, catalog, max_ex, min_ex, level, limit, candidates, count, gain, runes)
             if not plan:
                 raise ConfigError(
-                    f"{tq['slotName']}: the requirements leave no room in the query for the build's own stats. "
+                    f"{tq['slotName']}: the search is too complex for the trade site. "
                     "Remove a requirement, or set POESESSID to use your login's higher limit."
                 )
             return plan
@@ -655,15 +662,22 @@ def run_ladder(
                     if limit < 60:
                         raise
 
+        # Requirements of the config may leave room for fewer stats, or for none: then there is nothing to tighten
+        stats = build(0.0)["stats"]
+        count = min(count, len(stats))
+        step = (axis if count else "", count)
+        if step in done:
+            continue
+        done.add(step)
         step_key = f"{key}|{kind}|{axis}|{count}"
-        start = memory.get(step_key)
+        start = memory.get(step_key) if count else 0.0
         gains = [r["gain"] for r in stats]
         if dry_run or stopped:
-            p = build(start if start is not None else (0.0 if count >= 3 else gains[count - 1] * 0.65))
+            p = build(start if start is not None else (0.0 if count >= 3 or not gains else gains[count - 1] * 0.65))
             yield {**base, **{k: p[k] for k in ("query", "sort", "describe", "coarse")}, "url": trade_api.search_url(client.realm, client.league, trade_api.encode_query_id(p["query"])), "error": stopped}, []
             continue
         try:
-            hit = climb(ask, gains, count, room, start)
+            hit = climb(ask, gains, count, room, start) if count else (0.0, ask(0.0))
             if not hit:
                 continue
             gain, res = hit
