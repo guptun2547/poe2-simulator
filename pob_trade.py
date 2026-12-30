@@ -219,7 +219,7 @@ def pair_items(xml_path: Path, options: dict[str, Any], eligible: list[dict[str,
         if value <= 0.5 or (cfg["mode"] != "dps" and min(adds, r["dEHP"]) < -cfg["maxLoss"]):
             continue
         out.append({
-            "id": s["item"]["id"], "item": s["item"], "swap": s["swap"]["text"], "from": s["swap"]["from"], "to": s["swap"]["to"], "fixes": s["swap"]["fixes"], "about": s["swap"]["about"], "swapAlone": alone,
+            "id": s["item"]["id"], "item": s["item"], "swap": s["swap"]["text"], "from": s["swap"]["from"], "to": s["swap"]["to"], "fixes": s["swap"]["fixes"] if s["item"]["newHazards"] else None, "about": s["swap"]["about"], "swapAlone": alone,
             "together": r["dPrimaryMetric"], "itemAdds": round(adds, 2), "dEHP": r["dEHP"], "value": round(value, 2),
         })
     # Per item: the strongest pair, one with another new support, and one that gives up another old support

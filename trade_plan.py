@@ -542,9 +542,8 @@ def run_searches(
         max_ex = trade_api.parse_budget(s["budget"], rates_ex)
         min_ex = trade_api.parse_budget(s["minPrice"], rates_ex) if s.get("minPrice") else None
         contribution = contributions.get(slot) or {}
-        # Which stats are missing from the market depends on the price and on what the build ranks first
-        dead_key = f"{tq['category']}|{round(max_ex)}|{','.join(w['id'] for w in (tq.get('topWeights') or [])[:4])}"
-        dead = set(dead_by_key.get(dead_key) or [])
+        # Which stats never show up depends on the price and on what the build ranks first
+        slot_key = f"{tq['category']}|{round(max_ex)}|{','.join(w['id'] for w in (tq.get('topWeights') or [])[:4])}"
         found: dict[str, dict[str, Any]] = {}
 
         # Items found for one ring are tested in both ring slots; only "keep" depends on the ring being replaced
@@ -552,6 +551,9 @@ def run_searches(
         for kind in s["searches"]:
             if twin and kind != "keep":
                 continue
+            # Kept per kind: a stat crowded out of the paired results can still be the best one in the normal search
+            dead_key = f"{kind}|{slot_key}"
+            dead = set(dead_by_key.get(dead_key) or [])
             max_weights, limit, rounds = 35, client.max_complexity, 0
             while True:
                 plan = build_search(kind, s, tq, contribution, catalog, max_ex, min_ex, level, limit, dead, max_weights)

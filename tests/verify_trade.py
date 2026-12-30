@@ -211,6 +211,24 @@ def test_requests_are_not_wasted(_: Path) -> None:
     cands, searches = trade_plan.run_searches({"character": {"level": 95}, "tradeQueries": [belt], "slotContributions": []}, {**cfg, "searches": ["best"]}, client, cat, {"ratesEx": RATES})
     check(len(client.asked) == 2 and len(cands) == 1 and searches[0]["total"] == 1, f"mods of a unique must be replaced after one empty search: {len(client.asked)}")
 
+    class Crowded(FakeClient):
+        def search(self, query: dict[str, Any], sort: dict[str, str]) -> dict[str, Any]:
+            paired = any(f["id"] == FIRE for g in query["stats"] for f in g["filters"])
+            self.entries = fiery if paired else resisting
+            return super().search(query, sort)
+
+    flat = [m for m in listing["item"]["explicitMods"] if FIRE in m["hash"]]
+    rest = [m for m in listing["item"]["explicitMods"] if FIRE not in m["hash"]]
+    fiery = [{**listing, "id": f"f{i}", "item": {**listing["item"], "explicitMods": flat}} for i in range(12)]
+    resisting = [{**listing, "id": f"r{i}", "item": {**listing["item"], "explicitMods": rest}} for i in range(12)]
+    one_ring = {"character": {"level": 95}, "tradeQueries": [hazard_ring(cat)], "slotContributions": []}
+    fire_damage = cat.resolve("fire damage")
+    for run in ("first", "with what the paired search taught"):
+        client = Crowded([])
+        trade_plan.run_searches(one_ring, cfg, client, cat, {"ratesEx": RATES})
+        check(fire_damage in {f["id"] for g in client.asked[0]["stats"] for f in g["filters"]}, f"{run} run: the paired search must not cost the normal one a stat")
+    trade_plan.DEAD_STATS_PATH.unlink()
+
     rings = [hazard_ring(cat), {**hazard_ring(cat), "slotName": "Ring 2"}]
     analysis = {"character": {"level": 95}, "tradeQueries": rings, "slotContributions": []}
     _, searches = trade_plan.run_searches(analysis, cfg, FakeClient([listing]), cat, {"ratesEx": RATES})
@@ -409,6 +427,8 @@ def run_one(test: Any) -> str | None:
 def main() -> int:
     wanted = sys.argv[1:]
     tests = [t for t in TESTS if not wanted or any(w in t.__name__ for w in wanted)]
+    shared = tempfile.TemporaryDirectory()  # never write to the cache that real searches use
+    trade_plan.DEAD_STATS_PATH = Path(shared.name) / "dead.json"
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         failures = [f for f in pool.map(run_one, tests) if f]
     for failure in failures:
