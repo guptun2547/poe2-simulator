@@ -89,7 +89,7 @@
 - A slot holding a unique is searched only when it is named in `--slots` or in the config; otherwise the report lists it under "Not searched".
 - **Links**: "exact item" opens a search that was checked to contain that item; "found by this search" opens the exact query that found it. Only give the user links printed by the tool; never build one by hand.
 - Items without a known price are left out of the ranking and counted in the report. The ranking uses the build's primary metric and EHP, **never** standalone `Incendiary Shot` DPS.
-- The site limits searches per IP, so the tool keeps to 30 requests per 5 minutes and waits in between; about three slots fit without waiting long. Name only the slots you need. If the report says `NOT SEARCHED`, that slot has **no result**: say so and run it again later with `--slots`. Do not work around the limit.
+- The site limits searches per IP, so the tool keeps to 30 requests per 5 minutes and 20 searches per 10 minutes, and waits in between: count on about 10 minutes per slot. If the site orders a pause of up to 11 minutes, the run waits it out and goes on. The best two items of a slot get their links checked before the next slot is searched. Name only the slots you need. If the report says `NOT SEARCHED`, that slot has **no result**: say so and run it again later with `--slots`. Do not work around the limit.
 - Without a login a query holds about 4 weighted stats. The user may set `POESESSID` in their own shell for bigger queries; never ask for it in chat, print it or write it to a file.
 
 ## 5. Build Library ([pob_guides.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_guides.py)) — every build

@@ -733,9 +733,11 @@ def _missing_stats(plan: dict[str, Any], entries: list[dict[str, Any]], total: i
 
 def run_searches(
     analysis: dict[str, Any], cfg: dict[str, Any], client: trade_api.TradeClient, catalog: trade_api.TradeCatalog,
-    rates: dict[str, Any], dry_run: bool = False,
+    rates: dict[str, Any], dry_run: bool = False, after_slot: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Returns (candidates, searches). Every candidate carries the link of the search that found it."""
+    """Returns (candidates, searches). Every candidate carries the link of the search that found it.
+
+    after_slot(candidates of one slot) runs before the next slot is searched, unless the site has told us to stop."""
     rates_ex = rates["ratesEx"]
     level = int((analysis.get("character") or {}).get("level") or 100)
     contributions = {c["slotName"]: c for c in analysis.get("slotContributions") or []}
@@ -824,6 +826,8 @@ def run_searches(
         candidates.extend(found.values())
         if not dry_run:
             print(f"      {slot}: {len(found)} items{f' and those of {twin}' if twin else ''}", flush=True)
+            if after_slot and found and not stopped:
+                after_slot(list(found.values()))
 
     if not dry_run:
         DEAD_STATS_PATH.parent.mkdir(parents=True, exist_ok=True)

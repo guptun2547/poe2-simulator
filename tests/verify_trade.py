@@ -425,7 +425,7 @@ def test_items_pair_with_supports(_: Path) -> None:
     sim = sims["r"]
     check(not sim["breaks"] and sims["w"]["breaks"], "only the ring without lightning resistance may break the cap")
     check(any(h["code"] == "BABY_IGNITE_HAZARD" for h in sim["hazards"]), "the ring alone must be flagged")
-    eligible = [{**x, **{k: sims[x["id"]][k] for k in ("dPrimaryMetric", "breaks")}, "newHazards": ["BABY_IGNITE_HAZARD"]} for x in (item, weak)]
+    eligible = [{**x, **{k: sims[x["id"]][k] for k in ("dPrimaryMetric", "dTotalEHP", "breaks")}, "newHazards": ["BABY_IGNITE_HAZARD"]} for x in (item, weak)]
     analysis = {"primaryMetric": {"skillName": "Oil Grenade"}, "hazardFixes": {"BABY_IGNITE_HAZARD": {"skillName": "Oil Grenade", "supports": [{"name": "Elemental Focus"}]}}}
     swaps = [s for s in pob_trade.find_swaps(build, {"profile": "auto"}, analysis, cfg, set()) if s["fixes"]]
     check([s["from"] for s in swaps] and not {s["from"] for s in swaps} & set(cfg["keepSupports"]), f"keepSupports was ignored: {[s['text'] for s in swaps]}")
@@ -445,6 +445,42 @@ def test_scan_flags_hazards_and_skips(_: Path) -> None:
     check(flagged == {"Weapon 1 Swap": [], "Ring 1": [FIRE]}, f"{flagged}")
     check("Elemental Focus" in {x["name"] for x in a["hazardFixes"]["BABY_IGNITE_HAZARD"]["supports"]}, f"{a['hazardFixes']}")
     check({x["slotName"] for x in a["skippedSlots"]} == {"Weapon 1", "Weapon 2"}, f"{a['skippedSlots']}")
+
+
+def test_slots_are_checked_before_the_next_search(_: Path) -> None:
+    cat = catalog()
+    listing = json.loads((FIXTURES / "trade_listing.json").read_text(encoding="utf-8"))
+    cfg = {**trade_plan.load_config(None, {}, cat), "searches": ["best"], "slots": {"Ring 2": {"budget": "1 div"}}}
+    rings = [hazard_ring(cat), {**hazard_ring(cat), "slotName": "Ring 2"}]
+    log: list[str] = []
+
+    class Paused(FakeClient):
+        def search(self, query: dict[str, Any], sort: dict[str, str]) -> dict[str, Any]:
+            log.append("search")
+            if len(log) > 2:
+                raise trade_api.RateBudgetExceeded("The trade site asks to wait 10 minutes")
+            return super().search(query, sort)
+
+    trade_plan.run_searches({"character": {"level": 95}, "tradeQueries": rings, "slotContributions": []}, cfg, Paused([listing]), cat, {"ratesEx": RATES}, False, lambda found: log.append(found[0]["slotName"]))
+    check(log == ["search", "Ring 1", "search"], f"{log}")
+    known = {"a": {"state": "exact"}}
+    check(pob_trade.verify_links(None, cat, [{"id": "a"}, {"id": "b"}], 1, "securable", known) == known, "an item confirmed earlier must not be searched again")  # type: ignore[arg-type]
+
+
+def test_pair_shortlist(_: Path) -> None:
+    def row(i: str, slot: str, damage: float, ehp: float) -> dict[str, Any]:
+        return {"id": i, "slotName": slot, "rawText": i, "dPrimaryMetric": damage, "dTotalEHP": ehp, "breaks": [], "newHazards": ["H"]}
+
+    items = [row(f"frail{i}", "Gloves", 30 - i, -20) for i in range(9)] + [row(f"glove{i}", "Gloves", 15 - i, -5) for i in range(9)] + [row("ring", "Ring 1", 1, 0)]
+    swap = {"mutations": {}, "fixes": "H", "result": {"dPrimaryMetric": 0}, "text": "", "from": "", "to": "", "about": None}
+    tried: list[str] = []
+    original = pob_trade._whatif
+    pob_trade._whatif = lambda path, options, scenarios: tried.extend(s["item"]["id"] for s in scenarios) or []
+    try:
+        pob_trade.pair_items(Path("x"), {}, items, [swap], trade_plan.load_config(None, {}, catalog()), set())
+    finally:
+        pob_trade._whatif = original
+    check("ring" in tried and len(tried) == 8 and not any(i.startswith("frail") for i in tried), f"{tried}")
 
 
 def test_item_links(_: Path) -> None:
@@ -471,8 +507,12 @@ def test_rate_limiter(tmp: Path) -> None:
     lim.calls = {"search": [now - 1] * 4, "fetch": []}
     lim._save()
     check(len(trade_api.RateLimiter(tmp / "r.json").calls["search"]) == 4, "limits must survive a restart")
+    lim.calls = {"search": [now - 500 + 20 * i for i in range(20)], "fetch": []}
+    check(95 < lim.required_wait("search", now) < 105 and lim.required_wait("fetch", now) == 0, "20 searches in 10 minutes are the most we send")
     lim.block(600)
-    raises(trade_api.RateBudgetExceeded, lambda: trade_api.RateLimiter(tmp / "r.json").acquire("search"), "10 minutes")
+    check(590 < trade_api.RateLimiter(tmp / "r.json").required_wait("search", time.time()) < lim.max_wait_s, "the usual pause is waited out, also by a later run")
+    lim.block(900)
+    raises(trade_api.RateBudgetExceeded, lambda: trade_api.RateLimiter(tmp / "r.json").acquire("search"), "15 minutes")
     lim.blocked_until = 0
     lim.calls["search"] = [now - 1] * 299
     raises(trade_api.RateBudgetExceeded, lambda: lim.acquire("search"), "minutes")

@@ -201,10 +201,19 @@ def pair_items(xml_path: Path, options: dict[str, Any], eligible: list[dict[str,
     w = RANK_WEIGHTS[cfg["mode"]]
     # A support cannot repair a missing attribute or resistance, so items that break those are not paired
     usable = sorted((r for r in eligible if not r.get("breaks")), key=lambda r: -float(r["dPrimaryMetric"]))
-    risky = [r for r in usable if r["newHazards"]][:8]
+    # nor lost EHP. And one slot full of strong items must not crowd out the others.
+    if cfg["mode"] != "dps":
+        usable = [r for r in usable if float(r["dTotalEHP"]) >= -cfg["maxLoss"]]
     chosen: dict[str, dict[str, Any]] = {}
-    for r in risky + [r for r in usable if not r["newHazards"]][:4]:
-        chosen.setdefault(r["id"], r)
+    for hazardous, total in ((True, 8), (False, 4)):
+        group = [r for r in usable if bool(r["newHazards"]) == hazardous]
+        place: dict[str, int] = {}
+        turns = []
+        for r in group:
+            place[r["slotName"]] = place.get(r["slotName"], 0) + 1
+            turns.append((place[r["slotName"]], r))
+        for _, r in sorted(turns, key=lambda x: x[0])[:total]:
+            chosen.setdefault(r["id"], r)
     scenarios = [
         {"item": item, "swap": swap, "mutations": {**swap["mutations"], "replaceItems": [{"slotName": item["slotName"], "rawText": item["rawText"], "preserveRunes": True, "preserveAnoint": True}]}}
         for item in chosen.values() for swap in swaps
@@ -252,9 +261,12 @@ def pick(upgrades: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
     return out[:count]
 
 
-def verify_links(client: trade_api.TradeClient, catalog: trade_api.TradeCatalog, rows: list[dict[str, Any]], wanted: int, listing: str) -> dict[str, dict[str, Any]]:
+EARLY_CHECKS = 2  # links confirmed per slot before the next slot is searched
+
+
+def verify_links(client: trade_api.TradeClient, catalog: trade_api.TradeCatalog, rows: list[dict[str, Any]], wanted: int, listing: str, known: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """Check items on the site, most important first, until enough are confirmed. Returns a link state per item id."""
-    links: dict[str, dict[str, Any]] = {}
+    links: dict[str, dict[str, Any]] = dict(known or {})
     for row in rows:
         if row["id"] in links or sum(x["state"] != "gone" for x in links.values()) >= wanted:
             continue
@@ -270,6 +282,16 @@ def find_upgrades(
     catalog: trade_api.TradeCatalog, rates: dict[str, Any], dry_run: bool = False, reuse: bool = False,
 ) -> dict[str, Any]:
     saved = xml_path.with_name("trade_candidates.json")
+    wanted = int(cfg["verifyTop"])
+    base_hazards = {h["code"] for h in analysis.get("hazards") or []}
+    links: dict[str, dict[str, Any]] = {}
+
+    def check_slot(found: list[dict[str, Any]]) -> None:
+        """Confirm a slot's best items at once: a pause later in the scan must not leave every link unchecked."""
+        ranked = rank(found, simulate(xml_path, options, found), cfg, rates, base_hazards)
+        best = [r for r in ranked["upgrades"] + ranked["tradeOffs"] if r["safe"]][:EARLY_CHECKS]
+        links.update(verify_links(client, catalog, best, len(best), cfg["listing"]))
+
     if reuse:
         if not saved.is_file():
             raise ValueError("--reuse needs an earlier search in the same --out-dir")
@@ -278,7 +300,7 @@ def find_upgrades(
         for c in candidates:
             c["priceEx"] = trade_api.price_to_ex(c["priceAmount"], c["priceCurrency"], rates["ratesEx"])
     else:
-        candidates, searches = trade_plan.run_searches(analysis, cfg, client, catalog, rates, dry_run)
+        candidates, searches = trade_plan.run_searches(analysis, cfg, client, catalog, rates, dry_run, check_slot if wanted else None)
         if candidates:
             saved.write_text(json.dumps({"candidates": candidates, "searches": searches}, ensure_ascii=False), encoding="utf-8")
     result: dict[str, Any] = {"rates": rates, "searches": searches, "mode": cfg["mode"], "maxLoss": cfg["maxLoss"], "picks": [], "upgrades": [], "tradeOffs": [], "pairs": [], "repaired": [], "crafts": []}
@@ -286,7 +308,6 @@ def find_upgrades(
         return result
     slots = [t["slotName"] for t in analysis.get("tradeQueries") or [] if trade_plan.slot_settings(cfg, t["slotName"])["enabled"]]
     candidates = share_between_rings(candidates, slots)
-    base_hazards = {h["code"] for h in analysis.get("hazards") or []}
     print(f"      Simulating {len(candidates)} item swaps in PoB2...", flush=True)
     ranked = rank(candidates, simulate(xml_path, options, candidates), cfg, rates, base_hazards)
     swaps: list[dict[str, Any]] = []
@@ -305,15 +326,13 @@ def find_upgrades(
         repaired = trade_craft.repair_with_runes(xml_path, options, starts, RANK_WEIGHTS[cfg["mode"]])
         crafts = trade_craft.outlook(xml_path, options, repaired + starts, RANK_WEIGHTS[cfg["mode"]], base_hazards, rates["ratesEx"])[:5]
 
-    wanted = int(cfg["verifyTop"])
     picks = pick(ranked["upgrades"], 10)
     trade_offs = ranked["tradeOffs"][:5]
-    links: dict[str, dict[str, Any]] = {}
     if wanted and (picks or pairs or trade_offs or crafts or repaired):
         # What can be bought and worn comes first
         order = [p for p in picks if p["safe"]][:4] + [p["item"] for p in pairs[:3]] + repaired[:3] + [c["item"] for c in crafts[:2]] + picks + trade_offs + [p["item"] for p in pairs]
         print(f"      Checking the links of up to {wanted} items...", flush=True)
-        links = verify_links(client, catalog, order, wanted, cfg["listing"])
+        links = verify_links(client, catalog, order, wanted, cfg["listing"], links)
     gone = {i for i, x in links.items() if x["state"] == "gone"}
     ranked["stats"]["goneSinceSearch"] = len(gone)
 

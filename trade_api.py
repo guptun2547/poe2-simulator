@@ -109,15 +109,16 @@ DEFAULT_RULES = {
 }
 
 
-# The site also stops clients that stay inside the limits it reports: three runs with 42-55 requests (searches and fetches
-# together) were told to wait 10 minutes, runs with up to 32 never were. The exact rule is not published, so keep below that.
+# The site also stops clients that stay inside the limits it reports, with a 10 minute pause. The rule is not published;
+# these two caps are below everything that was paused so far: 54+ requests in 5 minutes, or 34 searches in 10 minutes.
 OWN_TOTAL = (30, 300)
+OWN_SEARCHES = (20, 600)
 
 
 class RateLimiter:
     """Keeps every window of the site's limits, across runs, so a long scan cannot earn a one hour ban."""
 
-    def __init__(self, state_path: Path | None = None, max_wait_s: float = 330.0):
+    def __init__(self, state_path: Path | None = None, max_wait_s: float = 660.0):
         self.path = state_path or CACHE_DIR / "trade_rate.json"
         self.max_wait_s = max_wait_s
         self.rules = {k: list(v) for k, v in DEFAULT_RULES.items()}
@@ -138,7 +139,7 @@ class RateLimiter:
     def required_wait(self, kind: str, now: float) -> float:
         calls = self.calls[kind]
         wait = max(0.0, self.blocked_until - now)
-        for limit, period in self.rules[kind]:
+        for limit, period in self.rules[kind] + ([(OWN_SEARCHES[0] + 1, OWN_SEARCHES[1])] if kind == "search" else []):
             recent = [t for t in calls if now - t < period]
             allowed = max(1, limit - 1)
             if len(recent) >= allowed:
@@ -188,7 +189,9 @@ class RateLimiter:
             # Hits missing from our record are older than the next shorter window, which already accounts for its own
             missing = count - len([t for t in self.calls[kind] if now - t < period])
             if missing > 0:
-                self.calls[kind] = sorted(self.calls[kind] + [now - shorter] * missing)
+                # Nor are they known to be recent, so they must not fill our own cap either
+                age = max(shorter, OWN_SEARCHES[1]) if period > OWN_SEARCHES[1] else shorter
+                self.calls[kind] = sorted(self.calls[kind] + [now - age] * missing)
             shorter = period
         self._save()
 
@@ -222,10 +225,10 @@ class TradeClient:
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", "ignore")
                 self.limiter.observe(kind, exc.headers)
-                if exc.code == 429 and attempt == 0:
+                if exc.code == 429:
                     wait = int(exc.headers.get("Retry-After") or 60) + 1
                     self.limiter.block(wait)
-                    if wait > self.limiter.max_wait_s:
+                    if attempt or wait > self.limiter.max_wait_s:
                         state = exc.headers.get("X-Rate-Limit-Ip-State") or exc.headers.get("X-Rate-Limit-Account-State") or "no detail"
                         raise RateBudgetExceeded(f"The trade site asks to wait {wait / 60:.0f} minutes ({kind} limit, state {state})") from exc
                     print(f"      [rate limit] the site asks to wait {wait}s", flush=True)
