@@ -181,16 +181,23 @@ def render(result: dict[str, Any], analysis: dict[str, Any]) -> list[str]:
             f"{st['unpriced']} without a known price, {st['overBudget']} over budget, {st['goneSinceSearch']} sold or changed since the search"
         )
     if result["picks"]:
-        lines += ["", "### Recommended items", f"| # | Slot | Item | Price | Δ{metric} | ΔEHP | ΔPhys hit | Gain/div | Fits as is? | Item |", "|---:|---|---|---:|---:|---:|---:|---:|---|---|"]
-        for i, p in enumerate(result["picks"], 1):
-            link = p.get("itemLink") or {}
-            label = {"exact": "exact item", "listed": f"1 of {link.get('total')}"}.get(link.get("state"), "")
-            cell = f"[{label}]({link['url']})" if link.get("url") else "link not checked"
-            issues = [*(p.get("breaks") or []), *(h.get("code") for h in p.get("hazards") or [])]
-            lines.append(
-                f"| {i} | {p['slotName']} | {p['displayName']} | {p['priceAmount']:g} {p['priceCurrency']} (~{fmt_num(p['priceEx'], 0)} ex) | {fmt_pct(p.get('dPrimaryMetric'))} | "
-                f"{fmt_pct(p.get('dTotalEHP'))} | {fmt_pct(p.get('dPhysMaxHit'))} | {fmt_num(p['gainPerDiv'])} | {'yes' if p['safe'] else 'NO: ' + ', '.join(issues)} | {cell} |"
-            )
+        numbered = list(enumerate(result["picks"], 1))
+        if not any(p["safe"] for _, p in numbered):
+            lines += ["", "**No upgrade fits as is. Each one below breaks something that has to be fixed first.**"]
+        for title, safe in (("Recommended items", True), ("Stronger, but only after fixing what they break", False)):
+            rows = [(i, p) for i, p in numbered if p["safe"] is safe]
+            if not rows:
+                continue
+            lines += ["", f"### {title}", f"| # | Slot | Item | Price | Δ{metric} | ΔEHP | ΔPhys hit | Gain/div | Breaks | Link |", "|---:|---|---|---:|---:|---:|---:|---:|---|---|"]
+            for i, p in rows:
+                link = p.get("itemLink") or {}
+                label = {"exact": "exact item", "listed": f"1 of {link.get('total')}"}.get(link.get("state"), "")
+                cell = f"[{label}]({link['url']})" if link.get("url") else "link not checked"
+                issues = [*(p.get("breaks") or []), *(h.get("code") for h in p.get("hazards") or [])]
+                lines.append(
+                    f"| {i} | {p['slotName']} | {p['displayName']} | {p['priceAmount']:g} {p['priceCurrency']} (~{fmt_num(p['priceEx'], 0)} ex) | {fmt_pct(p.get('dPrimaryMetric'))} | "
+                    f"{fmt_pct(p.get('dTotalEHP'))} | {fmt_pct(p.get('dPhysMaxHit'))} | {fmt_num(p['gainPerDiv'])} | {', '.join(issues) or '-'} | {cell} |"
+                )
         lines.append("")
         for i, p in enumerate(result["picks"], 1):
             lines.append(f"{i}. **{p['displayName']}**: {'; '.join(p.get('modsPreview') or [])} ([found by this search, result {p['searchRank']}]({p['searchUrl']}))")
