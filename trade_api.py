@@ -109,6 +109,11 @@ DEFAULT_RULES = {
 }
 
 
+# The site also stops clients that stay inside the limits it reports: three runs with 42-55 requests (searches and fetches
+# together) were told to wait 10 minutes, runs with up to 32 never were. The exact rule is not published, so keep below that.
+OWN_TOTAL = (30, 300)
+
+
 class RateLimiter:
     """Keeps every window of the site's limits, across runs, so a long scan cannot earn a one hour ban."""
 
@@ -138,6 +143,10 @@ class RateLimiter:
             allowed = max(1, limit - 1)
             if len(recent) >= allowed:
                 wait = max(wait, recent[-allowed] + period - now + 0.5)
+        limit, period = OWN_TOTAL
+        recent = sorted(t for kind_calls in self.calls.values() for t in kind_calls if now - t < period)
+        if len(recent) >= limit:
+            wait = max(wait, recent[-limit] + period - now + 0.5)
         return wait
 
     def acquire(self, kind: str) -> None:
@@ -190,6 +199,7 @@ class TradeClient:
         self.cookie = (cookie if cookie is not None else os.environ.get("POESESSID", "")).strip()
         self.limiter = limiter or RateLimiter()
         self.searches = 0
+        self.listings: dict[str, dict[str, Any]] = {}  # read during this run; searches of one slot overlap a lot
 
     @property
     def max_complexity(self) -> int:
@@ -247,11 +257,11 @@ class TradeClient:
         }
 
     def fetch(self, ids: list[str], query_id: str) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for i in range(0, len(ids), 10):
-            url = f"{SITE}/api/trade2/fetch/{','.join(ids[i:i + 10])}?query={query_id}"
-            out.extend(e for e in (self._request("fetch", url).get("result") or []) if e)
-        return out
+        new = [i for i in ids if i not in self.listings]
+        for i in range(0, len(new), 10):
+            url = f"{SITE}/api/trade2/fetch/{','.join(new[i:i + 10])}?query={query_id}"
+            self.listings.update((e["id"], e) for e in (self._request("fetch", url).get("result") or []) if e)
+        return [self.listings[i] for i in ids if i in self.listings]
 
 
 # --- Stat catalogue --------------------------------------------------------------------------------------------------
@@ -300,7 +310,9 @@ def stat_key(text: str) -> str:
 class TradeCatalog:
     """The site's own list of stats and filters, cached for a day."""
 
-    def __init__(self, stats: dict[str, Any], filters: dict[str, Any]):
+    def __init__(self, stats: dict[str, Any], filters: dict[str, Any], items: dict[str, Any] | None = None, leagues: dict[str, Any] | None = None):
+        self.bases = {e["type"] for g in (items or {}).get("result") or [] for e in g.get("entries") or [] if e.get("type")}
+        self.leagues = [(e.get("realm"), e["id"]) for e in (leagues or {}).get("result") or []]
         self.text: dict[str, str] = {}
         self.by_key: dict[tuple[str, str], str] = {}
         for group in stats.get("result") or []:
@@ -318,7 +330,7 @@ class TradeCatalog:
     @classmethod
     def load(cls) -> "TradeCatalog":
         parts = []
-        for name in ("stats", "filters"):
+        for name in ("stats", "filters", "items", "leagues"):
             path = CACHE_DIR / f"trade_{name}.json"
             fresh = path.is_file() and time.time() - path.stat().st_mtime < CATALOG_TTL_S
             if not fresh:

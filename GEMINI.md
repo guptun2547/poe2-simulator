@@ -80,9 +80,14 @@
 ## 4. Trade Search ([pob_trade.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_trade.py)) — every build
 - `python3 pob_trade.py <build> --budget "2 div" [--slots Ring,Gloves] [--require "Boots: movement speed >= 30"] [--mode dps|balanced|tank] [--config my_trade.json]`
 - Settings per slot (budget, required / excluded / any-of stats, weights, rarity, base, item level, corrupted, listing age): copy [trade_config.example.json](file:///Users/saksornyoothong-in/Documents/path-of-exiles/trade_config.example.json). Unknown names are errors, never ignored. Find stat names with `--find-stat "words"`; preview the queries with `--dry-run`; re-rank the last search with `--reuse`.
+- **Hazardous mods** (such as flat fire on a build whose setup skill can ignite) are tested in the engine and left out of the normal searches. When a support swap would remove the hazard, a separate `paired` search looks for them. Turn this off with `"avoidHazards": false`.
+- **Reading the report**: "Fits as is" can be bought and worn. "Fits together with a support swap" needs the named swap as well; quote **Item adds**, not the combined number, as the value of the purchase, because the swap itself is free. "Big gain, big cost" loses more than `maxLoss` (default 10%): show it with both numbers and let the user decide. Never summarise those as "nothing better found".
+- Support swaps are not scored for area, projectile count, fuse time or ground effects, and conditional bonuses ("against Ignited enemies") count as always active. Say so, and protect supports the user wants with `"keepSupports": ["Short Fuse II"]`.
+- Pairs of two items are **not** tested. Check one with `pob_sim.py whatif` before recommending both.
+- A slot holding a unique is searched only when it is named in `--slots` or in the config; otherwise the report lists it under "Not searched".
 - **Links**: "exact item" opens a search that was checked to contain that item; "found by this search" opens the exact query that found it. Only give the user links printed by the tool; never build one by hand.
 - Items without a known price are left out of the ranking and counted in the report. The ranking uses the build's primary metric and EHP, **never** standalone `Incendiary Shot` DPS.
-- The site limits searches per IP. If the report says `NOT SEARCHED`, that slot has **no result**: say so and run it again later with `--slots`. Do not work around the limit.
+- The site limits searches per IP, so the tool keeps to 30 requests per 5 minutes and waits in between; about three slots fit without waiting long. Name only the slots you need. If the report says `NOT SEARCHED`, that slot has **no result**: say so and run it again later with `--slots`. Do not work around the limit.
 - Without a login a query holds about 4 weighted stats. The user may set `POESESSID` in their own shell for bigger queries; never ask for it in chat, print it or write it to a file.
 
 ## 5. Build Library ([pob_guides.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_guides.py)) — every build

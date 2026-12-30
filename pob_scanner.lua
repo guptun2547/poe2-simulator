@@ -864,6 +864,133 @@ safeRun("generateTradeQueries", function()
 		return entry
 	end
 
+	-- Mods the build must avoid: put each strong mod on the equipped item and see whether a new hazard appears.
+	-- Testing on the item itself matters: fire damage on a weapon stays on that weapon, on a ring it reaches every attack.
+	local hazardGroups = {}
+	do
+		local pm = baseState.primaryMetric or {}
+		for _, idx in ipairs({ pm.setupGroupIndex or false, pm.detonatorGroupIndex or false, baseState.bestSkillGroupIndex or false }) do
+			if idx then table.insert(hazardGroups, idx) end
+		end
+	end
+	local function currentHazards()
+		local st = core.evaluateBuildState({ fast = true, skipDefence = true, skillGroupIndices = hazardGroups, metricRef = baseState.primaryMetric })
+		local found = {}
+		for _, h in ipairs(st.hazards or {}) do found[h.code .. ":" .. tostring(h.skillName)] = h end
+		return found
+	end
+	local knownHazards = currentHazards()
+	local function newHazard()
+		for key, h in pairs(currentHazards()) do
+			if not knownHazards[key] then return h end
+		end
+	end
+	local function sampleLine(label)
+		local n = 0
+		local line = label:gsub("#", function()
+			n = n + 1
+			return n == 1 and "20" or "35"
+		end)
+		return (line:gsub("^20 to ", "+20 to "):gsub("^20%% to ", "+20%% to "))
+	end
+	local function withItemLine(slot, line, fn)
+		local origId = slot.selItemId
+		local item = build.itemsTab.items[origId]
+		local log = core.applyMutations({ replaceItems = { { slotName = slot.slotName, rawText = item:BuildRaw() .. "\n" .. line } } })
+		local res = #log.errors == 0 and fn() or nil
+		slot:SetSelItemId(origId)
+		build.itemsTab:PopulateSlots()
+		build.itemsTab:UpdateSockets()
+		return res
+	end
+
+	-- Supports that would clear a hazard on the skill it hits
+	local function sharesFamily(ge, families)
+		for _, fam in ipairs(ge.gemFamily or {}) do
+			if families[fam] then return true end
+		end
+		return false
+	end
+	local function findFixes(hazard)
+		local fixes = {}
+		for _, group in ipairs(build.skillsTab.socketGroupList or {}) do
+			if group.enabled ~= false and core.getGroupSkillName(group) == hazard.skillName then
+				local pos, have, families = nil, {}, {}
+				for idx, g in ipairs(group.gemList) do
+					local ge = g.gemData and g.gemData.grantedEffect
+					if ge and ge.support then
+						pos = idx
+						have[g.gemData.name] = true
+						for _, fam in ipairs(ge.gemFamily or {}) do families[fam] = true end
+					end
+				end
+				local pGe = core.getPrimaryGrantedEffect(group, core.getGroupPrimaryActiveGem(group))
+				local active = nil
+				for _, ds in ipairs(group.displaySkillList or {}) do
+					if ds.activeEffect and ds.activeEffect.grantedEffect == pGe then active = ds break end
+				end
+				if active and pos then
+					local orig = group.gemList[pos]
+					for gemId, gd in pairs(build.data.gems or {}) do
+						local ge = gd.grantedEffect
+						if ge and ge.support and not ge.hidden and not ge.fromItem and not ge.fromTree and not gd.uniqueTriggered
+							and not have[gd.name] and not sharesFamily(ge, families) and calcLib.canGrantedEffectSupportActiveSkill(ge, active) then
+							group.gemList[pos] = {
+								level = gd.naturalMaxLevel or 1, corruptLevel = 0, quality = 0, count = 1, enabled = true,
+								enableGlobal1 = true, enableGlobal2 = true, gemId = gemId, nameSpec = gd.name,
+								skillId = gd.grantedEffectId, gemData = gd, statSet = {}, statSetCalcs = {},
+							}
+							build.skillsTab:ProcessSocketGroup(group)
+							if not newHazard() then table.insert(fixes, { name = gd.name, description = ge.description }) end
+						end
+					end
+					group.gemList[pos] = orig
+					build.skillsTab:ProcessSocketGroup(group)
+				end
+				break
+			end
+		end
+		table.sort(fixes, function(x, y) return x.name < y.name end)
+		return fixes
+	end
+
+	result.hazardFixes = {}
+	local hazardCache = {}
+	local function flagHazards(slot, entry)
+		-- Outside weapons a mod reaches the whole build, so one test per wording is enough for every slot
+		local prefix = (entry.category:match("^weapon") and entry.category or "gear") .. "|"
+		local labels, seen = {}, {}
+		for i = 1, math.min(14, #entry.topWeights) do
+			local label = entry.topWeights[i].label:lower()
+			if hazardCache[prefix .. label] == nil and not seen[label] then
+				seen[label] = true
+				table.insert(labels, entry.topWeights[i].label)
+			end
+		end
+		-- Test all mods at once and split only when something turns up: most slots need a single evaluation
+		local function test(from, to)
+			if from > to then return end
+			local lines = {}
+			for i = from, to do table.insert(lines, sampleLine(labels[i])) end
+			local code = withItemLine(slot, table.concat(lines, "\n"), function()
+				local h = newHazard()
+				if h and from == to and not result.hazardFixes[h.code] then
+					result.hazardFixes[h.code] = { skillName = h.skillName, supports = findFixes(h) }
+				end
+				return h and h.code
+			end)
+			if not code or from == to then
+				for i = from, to do hazardCache[prefix .. labels[i]:lower()] = code or false end
+				return
+			end
+			local mid = math.floor((from + to) / 2)
+			test(from, mid)
+			test(mid + 1, to)
+		end
+		test(1, #labels)
+		for _, w in ipairs(entry.topWeights) do w.hazard = hazardCache[prefix .. w.label:lower()] or nil end
+	end
+
 	local wantedSlots = nil
 	if type(options.tradeSlots) == "table" and #options.tradeSlots > 0 then
 		wantedSlots = {}
@@ -886,18 +1013,47 @@ safeRun("generateTradeQueries", function()
 		end
 	end
 
+	-- Slots with their own settings in the search config count as asked for by name
+	local configured = {}
+	for _, name in ipairs(type(options.configuredSlots) == "table" and options.configuredSlots or {}) do configured[tostring(name):lower()] = true end
+	result.skippedSlots = {}
+	local toCheck = {}
+	local equipped = {}
+
 	for _, entry in ipairs(core.collectEquippedSlots()) do
 		local name = entry.slot.slotName
+		equipped[name:lower()] = true
 		local searchable = not (name:match("^Flask") or name:match("^Charm"))
 		-- A unique usually defines the build, so it is only searched when the slot is asked for by name
-		if entry.item.rarity == "UNIQUE" and not (wantedSlots and wantedSlots[name:lower()]) then searchable = false end
+		if searchable and entry.item.rarity == "UNIQUE" and isWanted(name) and not entry.isJewel
+			and not (wantedSlots and wantedSlots[name:lower()]) and not configured[name:lower()] then
+			searchable = false
+			table.insert(result.skippedSlots, { slotName = name, reason = "a unique is equipped (" .. tostring(entry.item.name) .. "); name the slot to search it anyway" })
+		end
+		if entry.item.rarity == "UNIQUE" and entry.isJewel and not (wantedSlots and wantedSlots[name:lower()]) then searchable = false end
 		if entry.isJewel then searchable = searchable and name == worstJewel end
 		if searchable and isWanted(name) then
-			table.insert(result.tradeQueries, runSlotQuery(entry.slot, entry.isJewel))
+			local query = runSlotQuery(entry.slot, entry.isJewel)
+			table.insert(result.tradeQueries, query)
+			if query.category then table.insert(toCheck, { slot = entry.slot, query = query }) end
+		end
+	end
+	for _, list in ipairs({ options.tradeSlots or {}, options.configuredSlots or {} }) do
+		for _, name in ipairs(list) do
+			local low = tostring(name):lower()
+			local hasGroup = false
+			for slotName in pairs(equipped) do
+				if slotName == low or slotName:gsub("%s+%d+$", "") == low or (low == "weapon" and slotName:match("^weapon")) then hasGroup = true end
+			end
+			if not hasGroup and not equipped["!" .. low] then
+				equipped["!" .. low] = true
+				table.insert(result.skippedSlots, { slotName = name, reason = "nothing is equipped there, so there is nothing to compare with" })
+			end
 		end
 	end
 	calcsTab.GetMiscCalculator = nil
 	fastEv.cleanup()
+	for _, c in ipairs(toCheck) do flagHazards(c.slot, c.query) end
 end)
 
 core.writeFile(outJsonPath, dkjson.encode(result, { indent = true }))

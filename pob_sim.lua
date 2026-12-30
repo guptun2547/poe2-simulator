@@ -892,6 +892,7 @@ elseif cmd == "supports" then
 			local summ = summarizeDelta(exactSt, baseState)
 			summ.fromSupport = cand.fromSupport
 			summ.toSupport = cand.toSupport
+			summ.toDescription = toData.grantedEffect and toData.grantedEffect.description
 			summ.replaceSlot = idx
 			local updatedRow = findSkillRow(exactSt, tIdx)
 			if updatedRow and updatedRow.statSets[1] then

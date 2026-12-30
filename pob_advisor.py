@@ -219,7 +219,7 @@ def main() -> int:
         print("[1/2] Auditing the build in PoB2...", flush=True)
         analysis = run_engine_json(
             "pob_scanner.lua",
-            {**options, "mode": (cfg or {}).get("mode") or args.mode, "tradeSlots": slots, "skipTrade": args.no_trade},
+            {**options, "mode": (cfg or {}).get("mode") or args.mode, "tradeSlots": slots, "configuredSlots": trade_plan.configured_slots(cfg) if cfg else [], "skipTrade": args.no_trade},
             xml_path,
         )
         trade = None

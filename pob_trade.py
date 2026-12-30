@@ -8,6 +8,7 @@ recommended item gets a link that has been checked to show that very item.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import sys
 import tempfile
@@ -17,9 +18,12 @@ from typing import Any
 import trade_api
 import trade_plan
 from pob_common import ROOT_DIR, BuildImportError, describe_import, fmt_num, fmt_pct, load_build_xml, run_engine_json
+from pob_sim import run_pob_sim
 
 # damage, EHP, physical max hit, chaos max hit
 RANK_WEIGHTS = {"dps": (1.0, 0.1, 0.0, 0.0), "balanced": (1.0, 0.5, 0.2, 0.1), "tank": (0.4, 1.0, 0.5, 0.25)}
+WORKERS = 3
+BIG_GAIN = 5.0  # percent; from here an item is worth showing even when it costs more than maxLoss
 MIN_PRICE_DIV = 0.1  # below this the price no longer matters, only the trouble of trading
 
 
@@ -32,18 +36,23 @@ def scan_for_trade(xml_path: Path, options: dict[str, Any], cfg: dict[str, Any],
             "sections": ["populateBaseline", "scanSlotContributions", "generateTradeQueries"],
             "skipModBreakdown": True,
             "tradeSlots": slots,
+            "configuredSlots": trade_plan.configured_slots(cfg),
         },
         xml_path,
     )
 
 
 def simulate(xml_path: Path, options: dict[str, Any], candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not candidates:
-        return []
-    with tempfile.TemporaryDirectory(prefix="pob2_cand_") as tmp:
-        path = Path(tmp) / "candidates.json"
-        path.write_text(json.dumps([{k: c[k] for k in ("id", "slotName", "rawText")} for c in candidates]), encoding="utf-8")
-        return run_engine_json("pob_eval_items.lua", options, xml_path, path)
+    """Equip every candidate in PoB2, spread over a few engines."""
+    def run(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with tempfile.TemporaryDirectory(prefix="pob2_cand_") as tmp:
+            path = Path(tmp) / "candidates.json"
+            path.write_text(json.dumps([{k: c[k] for k in ("id", "slotName", "rawText")} for c in chunk]), encoding="utf-8")
+            return run_engine_json("pob_eval_items.lua", options, xml_path, path)
+
+    chunks = [c for c in (candidates[i::WORKERS] for i in range(WORKERS)) if c]
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        return [r for part in pool.map(run, chunks) for r in part]
 
 
 def share_between_rings(candidates: list[dict[str, Any]], slots: list[str]) -> list[dict[str, Any]]:
@@ -57,14 +66,16 @@ def share_between_rings(candidates: list[dict[str, Any]], slots: list[str]) -> l
     return list(out.values())
 
 
-def rank(candidates: list[dict[str, Any]], rows: list[dict[str, Any]], cfg: dict[str, Any], rates: dict[str, Any]) -> dict[str, Any]:
+def rank(candidates: list[dict[str, Any]], rows: list[dict[str, Any]], cfg: dict[str, Any], rates: dict[str, Any], base_hazards: set[str] | None = None) -> dict[str, Any]:
     """Join listings with their simulation. Listings without a usable price never enter a ranking."""
     by_key = {(r.get("id"), r.get("slotName")): r for r in rows}
     w = RANK_WEIGHTS[cfg["mode"]]
     per_div = float(rates["exPerDiv"])
-    stats = {"listed": len(candidates), "unpriced": 0, "overBudget": 0, "notSimulated": 0, "notBetter": 0}
+    stats = {"listed": len(candidates), "unpriced": 0, "overBudget": 0, "notSimulated": 0, "notBetter": 0, "tradeOff": 0}
     upgrades: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    trade_offs: list[dict[str, Any]] = []
+    eligible: list[dict[str, Any]] = []
     failures: list[str] = []
     for c in candidates:
         r = by_key.get((c["id"], c["slotName"])) or {}
@@ -84,15 +95,143 @@ def rank(candidates: list[dict[str, Any]], rows: list[dict[str, Any]], cfg: dict
         row["gain"] = round(sum(a * b for a, b in zip(w, d)), 2)
         row["priceDiv"] = round(c["priceEx"] / per_div, 3)
         row["gainPerDiv"] = round(row["gain"] / max(row["priceDiv"], MIN_PRICE_DIV), 2)
-        row["safe"] = bool(row.get("dropInSafe"))
-        if row["gain"] <= 0.5 or (cfg["mode"] != "dps" and min(d[0], d[1]) < -10):
+        row["newHazards"] = sorted({h["code"] for h in row.get("hazards") or []} - (base_hazards or set()))
+        row["safe"] = not row.get("breaks") and not row["newHazards"]
+        eligible.append(row)
+        if cfg["mode"] != "dps" and min(d[0], d[1]) < -cfg["maxLoss"]:
+            if max(d[0], d[1]) >= BIG_GAIN:
+                stats["tradeOff"] += 1
+                trade_offs.append(row)
+                continue
+            stats["notBetter"] += 1
+            rejected.append(row)
+            continue
+        if row["gain"] <= 0.5:
             stats["notBetter"] += 1
             rejected.append(row)
             continue
         upgrades.append(row)
     upgrades.sort(key=lambda x: (x["safe"], x["gain"]), reverse=True)
     rejected.sort(key=lambda x: x["gain"], reverse=True)
-    return {"upgrades": upgrades, "rejected": rejected, "stats": stats, "failures": failures[:10]}
+    trade_offs.sort(key=lambda x: (x["safe"], x["gain"]), reverse=True)
+    return {"upgrades": upgrades, "tradeOffs": trade_offs, "rejected": rejected, "eligible": eligible, "stats": stats, "failures": failures[:10]}
+
+
+# --- Items together with support swaps -------------------------------------------------------------------------------
+
+def _whatif(xml_path: Path, options: dict[str, Any], scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Simulate scenarios on parallel engines. Adds the change of the weaker weapon set's EHP, like the item simulation."""
+    chunks = [scenarios[i::WORKERS] for i in range(WORKERS)]
+
+    def run(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not chunk:
+            return []
+        data = run_pob_sim({"command": "whatif", "xmlPath": str(xml_path), "options": options, "scenarios": [{"name": str(i), "mutations": s["mutations"]} for i, s in enumerate(chunk)]})
+        base = min(data["baseline"]["ws1EHP"], data["baseline"]["ws2EHP"]) or 1
+        for r in data["scenarios"]:
+            r["dEHP"] = round(100 * (min(r["ws1EHP"], r["ws2EHP"]) / base - 1), 2)
+        return [{**s, "result": r} for s, r in zip(chunk, data["scenarios"])]
+
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        return [r for part in pool.map(run, chunks) for r in part]
+
+
+def _clean(result: dict[str, Any], base_hazards: set[str]) -> bool:
+    return not result.get("errors") and not result.get("breaks") and not {h["code"] for h in result.get("hazards") or []} - base_hazards
+
+
+def _swap(skill: str, old: str, new: str, fixes: str | None = None, about: str | None = None) -> dict[str, Any]:
+    return {"skill": skill, "from": old, "to": new, "fixes": fixes, "about": about, "text": f"{skill}: {old} -> {new}", "mutations": {"setGems": [{"skillName": skill, "swapSupport": {"from": old, "to": new}}]}}
+
+
+def choose_swaps(rows: list[dict[str, Any]], per_kind: int = 5) -> list[dict[str, Any]]:
+    """The two strongest swaps, then the best one for each other support that could be given up, so there is a choice."""
+    rows = sorted(rows, key=lambda r: -r["result"]["dPrimaryMetric"])
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if len(out) < 2 and r["to"] not in {o["to"] for o in out}:
+            out.append(r)
+    for r in rows:
+        if len(out) < per_kind and r["from"] not in {o["from"] for o in out}:
+            out.append(r)
+    return out
+
+
+def find_swaps(xml_path: Path, options: dict[str, Any], analysis: dict[str, Any], cfg: dict[str, Any], base_hazards: set[str]) -> list[dict[str, Any]]:
+    """Support swaps worth combining with an item: those that remove a hazard, and each main skill's best ones."""
+    profile = run_pob_sim({"command": "profile", "xmlPath": str(xml_path), "options": options})
+    supports: dict[str, list[str]] = {}
+    for sk in profile["skills"]:
+        supports.setdefault(sk["name"], sk["supports"])
+    keep = {k.lower() for k in cfg["keepSupports"]}
+    unknown = keep - {x.lower() for sups in supports.values() for x in sups}
+    if unknown:
+        raise trade_plan.ConfigError(f"keepSupports: the build does not use {', '.join(sorted(unknown))}")
+
+    fixing = [
+        _swap(fix["skillName"], old, new["name"], code, new.get("description"))
+        for code, fix in (analysis.get("hazardFixes") or {}).items()
+        for new in fix.get("supports") or []
+        for old in supports.get(fix["skillName"], [])
+        if old.lower() not in keep
+    ]
+    mains = [x for x in str(analysis["primaryMetric"].get("skillName") or "").split(" + ") if supports.get(x)]
+
+    def best_of(skill: str) -> list[dict[str, Any]]:
+        data = run_pob_sim({"command": "supports", "xmlPath": str(xml_path), "options": options, "skillName": skill, "top": 40})
+        return [
+            {**_swap(skill, r["fromSupport"], r["toSupport"], None, r.get("toDescription")), "result": {"dPrimaryMetric": r["dPrimaryMetric"], "breaks": r.get("breaks"), "hazards": r.get("hazards")}}
+            for r in data.get("bestSwaps") or []
+            if r["fromSupport"] in supports[skill] and r["fromSupport"].lower() not in keep
+        ]
+
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        general = [r for part in pool.map(best_of, mains) for r in part]
+    fixed = [r for r in _whatif(xml_path, options, fixing) if _clean(r["result"], base_hazards) and r["result"]["dPrimaryMetric"] > -5] if fixing else []
+    out = choose_swaps(fixed)
+    for skill in mains:
+        rows = [r for r in general if r["skill"] == skill and _clean(r["result"], base_hazards) and r["result"]["dPrimaryMetric"] > 1]
+        out += [r for r in choose_swaps(rows, 2) if r["text"] not in {o["text"] for o in out}]
+    return out
+
+
+def pair_items(xml_path: Path, options: dict[str, Any], eligible: list[dict[str, Any]], swaps: list[dict[str, Any]], cfg: dict[str, Any], base_hazards: set[str]) -> list[dict[str, Any]]:
+    """Items and support swaps simulated together. Only pairs in which the item adds something to the swap are kept."""
+    w = RANK_WEIGHTS[cfg["mode"]]
+    # A support cannot repair a missing attribute or resistance, so items that break those are not paired
+    usable = sorted((r for r in eligible if not r.get("breaks")), key=lambda r: -float(r["dPrimaryMetric"]))
+    risky = [r for r in usable if r["newHazards"]][:8]
+    chosen: dict[str, dict[str, Any]] = {}
+    for r in risky + [r for r in usable if not r["newHazards"]][:4]:
+        chosen.setdefault(r["id"], r)
+    scenarios = [
+        {"item": item, "swap": swap, "mutations": {**swap["mutations"], "replaceItems": [{"slotName": item["slotName"], "rawText": item["rawText"], "preserveRunes": True, "preserveAnoint": True}]}}
+        for item in chosen.values() for swap in swaps
+        if swap["fixes"] or not item["newHazards"]
+    ]
+    out = []
+    for s in _whatif(xml_path, options, scenarios) if scenarios else []:
+        r, alone = s["result"], float(s["swap"]["result"]["dPrimaryMetric"])
+        if not _clean(r, base_hazards) or r.get("warnings"):
+            continue
+        adds = 100 * ((1 + r["dPrimaryMetric"] / 100) / (1 + alone / 100) - 1)
+        value = w[0] * adds + w[1] * r["dEHP"]
+        if value <= 0.5 or (cfg["mode"] != "dps" and min(adds, r["dEHP"]) < -cfg["maxLoss"]):
+            continue
+        out.append({
+            "id": s["item"]["id"], "item": s["item"], "swap": s["swap"]["text"], "from": s["swap"]["from"], "to": s["swap"]["to"], "fixes": s["swap"]["fixes"], "about": s["swap"]["about"], "swapAlone": alone,
+            "together": r["dPrimaryMetric"], "itemAdds": round(adds, 2), "dEHP": r["dEHP"], "value": round(value, 2),
+        })
+    # Per item: the strongest pair, one with another new support, and one that gives up another old support
+    kept: list[dict[str, Any]] = []
+    items = sorted({x["id"] for x in out}, key=lambda i: (-max(x["value"] for x in out if x["id"] == i), i))
+    for item_id in items[:5]:
+        mine = sorted((x for x in out if x["id"] == item_id), key=lambda x: (-x["together"], x["swap"]))
+        best = mine[0]
+        other_new = next((x for x in mine if x["to"] != best["to"]), None)
+        other_old = next((x for x in mine if x["from"] not in {best["from"], (other_new or best)["from"]}), None)
+        kept += [x for x in (best, other_new, other_old) if x]
+    return kept
 
 
 def pick(upgrades: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
@@ -112,22 +251,17 @@ def pick(upgrades: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
     return out[:count]
 
 
-def verify_links(client: trade_api.TradeClient, catalog: trade_api.TradeCatalog, picks: list[dict[str, Any]], wanted: int, listing: str) -> tuple[list[dict[str, Any]], int]:
-    """Check each pick on the site until enough are confirmed; items that are gone are dropped."""
-    kept: list[dict[str, Any]] = []
-    gone = 0
-    for row in picks:
-        if len(kept) >= wanted:
-            break
-        try:
-            link = trade_api.verify_item_link(client, catalog, row["entry"], listing)
-        except trade_api.TradeError as exc:
-            link = {"state": "unverified", "url": None, "error": str(exc)}
-        if link["state"] == "gone":
-            gone += 1
+def verify_links(client: trade_api.TradeClient, catalog: trade_api.TradeCatalog, rows: list[dict[str, Any]], wanted: int, listing: str) -> dict[str, dict[str, Any]]:
+    """Check items on the site, most important first, until enough are confirmed. Returns a link state per item id."""
+    links: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["id"] in links or sum(x["state"] != "gone" for x in links.values()) >= wanted:
             continue
-        kept.append({**row, "itemLink": link})
-    return kept, gone
+        try:
+            links[row["id"]] = trade_api.verify_item_link(client, catalog, row["entry"], listing)
+        except trade_api.TradeError as exc:
+            links[row["id"]] = {"state": "unverified", "url": None, "error": str(exc)}
+    return links
 
 
 def find_upgrades(
@@ -146,78 +280,124 @@ def find_upgrades(
         candidates, searches = trade_plan.run_searches(analysis, cfg, client, catalog, rates, dry_run)
         if candidates:
             saved.write_text(json.dumps({"candidates": candidates, "searches": searches}, ensure_ascii=False), encoding="utf-8")
-    result: dict[str, Any] = {"rates": rates, "searches": searches, "mode": cfg["mode"], "picks": [], "upgrades": []}
+    result: dict[str, Any] = {"rates": rates, "searches": searches, "mode": cfg["mode"], "maxLoss": cfg["maxLoss"], "picks": [], "upgrades": [], "tradeOffs": [], "pairs": []}
     if dry_run:
         return result
     slots = [t["slotName"] for t in analysis.get("tradeQueries") or [] if trade_plan.slot_settings(cfg, t["slotName"])["enabled"]]
     candidates = share_between_rings(candidates, slots)
+    base_hazards = {h["code"] for h in analysis.get("hazards") or []}
     print(f"      Simulating {len(candidates)} item swaps in PoB2...", flush=True)
-    ranked = rank(candidates, simulate(xml_path, options, candidates), cfg, rates)
+    ranked = rank(candidates, simulate(xml_path, options, candidates), cfg, rates, base_hazards)
+    swaps: list[dict[str, Any]] = []
+    pairs: list[dict[str, Any]] = []
+    if cfg["pairSupports"] and ranked["eligible"]:
+        print("      Testing items together with support swaps...", flush=True)
+        swaps = find_swaps(xml_path, options, analysis, cfg, base_hazards)
+        pairs = pair_items(xml_path, options, ranked["eligible"], swaps, cfg, base_hazards)
+
     wanted = int(cfg["verifyTop"])
-    picks = pick(ranked["upgrades"], wanted + 5 if wanted else 10)
-    gone = 0
-    if wanted and picks:
-        print(f"      Checking the links of the top {min(wanted, len(picks))} items...", flush=True)
-        picks, gone = verify_links(client, catalog, picks, wanted, cfg["listing"])
-    ranked["stats"]["goneSinceSearch"] = gone
-    drop = ("entry", "rawText")
+    picks = pick(ranked["upgrades"], 10)
+    trade_offs = ranked["tradeOffs"][:5]
+    links: dict[str, dict[str, Any]] = {}
+    if wanted and (picks or pairs or trade_offs):
+        # What can be bought and worn comes first
+        order = [p for p in picks if p["safe"]][:4] + [p["item"] for p in pairs[:6]] + picks + trade_offs + [p["item"] for p in pairs]
+        print(f"      Checking the links of up to {wanted} items...", flush=True)
+        links = verify_links(client, catalog, order, wanted, cfg["listing"])
+    gone = {i for i, x in links.items() if x["state"] == "gone"}
+    ranked["stats"]["goneSinceSearch"] = len(gone)
+
+    def out(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**{k: v for k, v in r.items() if k not in ("entry", "rawText")}, "itemLink": links.get(r["id"])} for r in rows if r["id"] not in gone]
+
     result.update(
-        picks=[{k: v for k, v in p.items() if k not in drop} for p in picks],
-        upgrades=[{k: v for k, v in u.items() if k not in drop} for u in ranked["upgrades"]],
-        closest=[{k: v for k, v in r.items() if k not in drop} for r in ranked["rejected"][:5]],
+        picks=out(picks), upgrades=out(ranked["upgrades"]), tradeOffs=out(trade_offs), closest=out(ranked["rejected"][:5]),
+        pairs=[{**p, "item": out([p["item"]])[0]} for p in pairs if p["id"] not in gone],
+        swaps=[{"text": x["text"], "fixes": x["fixes"], "dPrimaryMetric": x["result"]["dPrimaryMetric"]} for x in swaps],
         stats=ranked["stats"], failures=ranked["failures"], siteSearches=client.searches,
     )
     return result
+
+
+def _link(row: dict[str, Any]) -> str:
+    link = row.get("itemLink") or {}
+    label = {"exact": "exact item", "listed": f"1 of {link.get('total')}"}.get(link.get("state"), "")
+    return f"[{label}]({link['url']})" if link.get("url") else f"[its search]({row['searchUrl']}), result {row['searchRank']} (not checked)"
+
+
+def _price(row: dict[str, Any]) -> str:
+    return f"{row['priceAmount']:g} {row['priceCurrency']} (~{fmt_num(row['priceEx'], 0)} ex)"
+
+
+def _table(rows: list[tuple[int, dict[str, Any]]], metric: str) -> list[str]:
+    lines = [f"| # | Slot | Item | Price | Δ{metric} | ΔEHP | ΔPhys hit | Gain/div | Breaks | Link |", "|---:|---|---|---:|---:|---:|---:|---:|---|---|"]
+    for i, p in rows:
+        issues = [*(p.get("breaks") or []), *(p.get("newHazards") or [])]
+        lines.append(
+            f"| {i} | {p['slotName']} | {p['displayName']} | {_price(p)} | {fmt_pct(p.get('dPrimaryMetric'))} | "
+            f"{fmt_pct(p.get('dTotalEHP'))} | {fmt_pct(p.get('dPhysMaxHit'))} | {fmt_num(p['gainPerDiv'])} | {', '.join(issues) or '-'} | {_link(p)} |"
+        )
+    return lines
+
+
+def _details(i: int, p: dict[str, Any]) -> str:
+    notes = f" **Not counted: {'; '.join(p['warnings'])}**" if p.get("warnings") else ""
+    return f"{i}. **{p['displayName']}**: {'; '.join(p.get('modsPreview') or [])}.{notes} ([found by this search, result {p['searchRank']}]({p['searchUrl']}))"
 
 
 def render(result: dict[str, Any], analysis: dict[str, Any]) -> list[str]:
     rates = result["rates"]
     metric = (analysis.get("primaryMetric") or {}).get("name") or "DPS"
     lines = [f"- Rates: 1 div = {fmt_num(rates['exPerDiv'])} ex, 1 chaos = {fmt_num(rates['exPerChaos'], 2)} ex ({rates['source']})"]
+    if "fallback" in str(rates["source"]):
+        lines.append("- **WARNING: live exchange rates are unavailable. Prices below use old rates; check them on the site.**")
     st = result.get("stats")
     if st:
         lines.append(
-            f"- {st['listed']} item/slot pairs: {len(result['upgrades'])} upgrades, {st['notBetter']} not better, {st['notSimulated']} not readable by PoB2, "
+            f"- {st['listed']} item/slot pairs: {len(result['upgrades'])} upgrades, {st['tradeOff']} big trade-offs, {st['notBetter']} not better, {st['notSimulated']} not readable by PoB2, "
             f"{st['unpriced']} without a known price, {st['overBudget']} over budget, {st['goneSinceSearch']} sold or changed since the search"
         )
-    if result["picks"]:
-        numbered = list(enumerate(result["picks"], 1))
-        if not any(p["safe"] for _, p in numbered):
-            lines += ["", "**No upgrade fits as is. Each one below breaks something that has to be fixed first.**"]
-        for title, safe in (("Recommended items", True), ("Stronger, but only after fixing what they break", False)):
-            rows = [(i, p) for i, p in numbered if p["safe"] is safe]
-            if not rows:
-                continue
-            lines += ["", f"### {title}", f"| # | Slot | Item | Price | Δ{metric} | ΔEHP | ΔPhys hit | Gain/div | Breaks | Link |", "|---:|---|---|---:|---:|---:|---:|---:|---|---|"]
-            for i, p in rows:
-                link = p.get("itemLink") or {}
-                label = {"exact": "exact item", "listed": f"1 of {link.get('total')}"}.get(link.get("state"), "")
-                cell = f"[{label}]({link['url']})" if link.get("url") else "link not checked"
-                issues = [*(p.get("breaks") or []), *(h.get("code") for h in p.get("hazards") or [])]
-                lines.append(
-                    f"| {i} | {p['slotName']} | {p['displayName']} | {p['priceAmount']:g} {p['priceCurrency']} (~{fmt_num(p['priceEx'], 0)} ex) | {fmt_pct(p.get('dPrimaryMetric'))} | "
-                    f"{fmt_pct(p.get('dTotalEHP'))} | {fmt_pct(p.get('dPhysMaxHit'))} | {fmt_num(p['gainPerDiv'])} | {', '.join(issues) or '-'} | {cell} |"
-                )
-        lines.append("")
-        for i, p in enumerate(result["picks"], 1):
-            lines.append(f"{i}. **{p['displayName']}**: {'; '.join(p.get('modsPreview') or [])} ([found by this search, result {p['searchRank']}]({p['searchUrl']}))")
-        lines += ["", "_Simulated with your current runes and anoint moved to the new item where it can take them. Each change is measured alone; two swaps together can differ._"]
-    elif st:
-        lines += ["", "No listed item within the budget beats the current gear. The closest ones:"]
-        for r in result.get("closest") or []:
-            lines.append(
-                f"- {r['slotName']}: {r['displayName']} ({r['priceAmount']:g} {r['priceCurrency']}): {metric} {fmt_pct(r.get('dPrimaryMetric'))}, "
-                f"EHP {fmt_pct(r.get('dTotalEHP'))}{', breaks ' + ', '.join(r['breaks']) if r.get('breaks') else ''} ({'; '.join(r.get('modsPreview') or [])})"
-            )
+        listed = [*result["picks"], *result["tradeOffs"]]
+        known = {p["id"] for p in listed}
+        listed += {p["id"]: p["item"] for p in result["pairs"] if p["id"] not in known}.values()
+        numbered = list(enumerate(listed, 1))
+        n = len(result["picks"])
+        safe = [(i, p) for i, p in numbered[:n] if p["safe"]]
+        unsafe = [(i, p) for i, p in numbered[:n] if not p["safe"]]
+        lines += ["", "### Fits as is", *(_table(safe, metric) if safe else ["Nothing found: no item within the budget improves the build without breaking something or costing more than maxLoss."])]
+        if result["pairs"]:
+            of = {p["id"]: i for i, p in reversed(numbered)}
+            lines += [
+                "", "### Fits together with a support swap", f"| # | Item | Price | Support swap | Together Δ{metric} | Swap alone | Item adds | ΔEHP | Link |", "|---:|---|---:|---|---:|---:|---:|---:|---|",
+                *(f"| {of[p['id']]} | {p['item']['slotName']}: {p['item']['displayName']} | {_price(p['item'])} | {p['swap']}{' (removes ' + p['fixes'] + ')' if p['fixes'] else ''} | {fmt_pct(p['together'])} | {fmt_pct(p['swapAlone'])} | {fmt_pct(p['itemAdds'])} | {fmt_pct(p['dEHP'])} | {_link(p['item'])} |" for p in result["pairs"]),
+                "", *(f"- `{name}`: {about}" for name, about in {p["to"]: p["about"] for p in result["pairs"] if p.get("about")}.items()),
+                "", "_\"Item adds\" is what the purchase brings on top of the free swap. The support you give up may matter for things that are not scored: area, extra projectiles, fuse time, ground effects. List it under keepSupports to protect it. A bonus with a condition (such as \"against Ignited enemies\") is counted as if the condition always holds._",
+            ]
+        if unsafe:
+            lines += ["", "### Stronger, but only after fixing what they break", *_table(unsafe, metric)]
+        if result["tradeOffs"]:
+            lines += ["", f"### Big gain, big cost (loses more than {result['maxLoss']:g}% of damage or EHP)", *_table(numbered[n : n + len(result["tradeOffs"])], metric)]
+        if numbered:
+            lines += ["", *(_details(i, p) for i, p in numbered)]
+            lines += ["", "_Simulated with your current runes and anoint moved to the new item where it can take them. Rings are searched once and tested in both slots. Items are not tested together with each other._"]
+        elif result.get("closest"):
+            lines += ["", "The closest ones:"]
+            lines += [
+                f"- {r['slotName']}: {r['displayName']} ({_price(r)}): {metric} {fmt_pct(r.get('dPrimaryMetric'))}, EHP {fmt_pct(r.get('dTotalEHP'))}{', breaks ' + ', '.join(r['breaks']) if r.get('breaks') else ''} ({'; '.join(r.get('modsPreview') or [])})"
+                for r in result["closest"]
+            ]
+    for x in analysis.get("skippedSlots") or []:
+        lines.append(f"- Not searched: **{x['slotName']}**, {x['reason']}")
     lines += ["", "### Searches (each link opens exactly the query described)"]
     for s in result["searches"]:
         if s.get("error"):
             link = f" ([open the search yourself]({s['url']}): {s['describe']})" if s.get("url") else ""
             lines.append(f"- **{s['slotName']}** ({s['kind']}): NOT SEARCHED, {s['error']}{link}")
             continue
-        total = f"{s['total']}{'+' if s.get('inexact') else ''} listings, read {s['read']}" if "total" in s else "not run"
+        rough = " **Sorted by one stat only: these requirements leave no room for the full ranking without a login.**" if s.get("coarse") else ""
+        total = f"{s['total']}{'+' if s.get('inexact') else ''} listings, read {s['read']}{', left out ' + str(s['leftOut']) if s.get('leftOut') else ''}" if "total" in s else "not run"
         flag = "" if s.get("linkMatchesQuery", True) else " **(link differs from the query)**"
-        lines.append(f"- **{s['slotName']}** ({s['kind']}): [open]({s['url']}){flag} ({total}): {s['describe']}")
+        lines.append(f"- **{s['slotName']}** ({s['kind']}): [open]({s['url']}){flag} ({total}): {s['describe']}{rough}")
     return lines
 
 
