@@ -7,8 +7,9 @@
 
 ## 1. Active Build Identity & Reference Guide (Conquerors of Wraeclast) — Gemling Oil Grenade Ignite ONLY
 - **Build**: Gemling Legionnaire — **Oil Grenade (`Redemption`, WS1) + Incendiary Shot (`Gale Core`, WS2) Ignite**
-- **Reference PoB (PoE2 1.0)**: `https://poe.ninja/poe2/pob/2fb89` (Raw: `https://poe.ninja/poe2/pob/raw/2fb89`)
-- **Reference Videos (Redviles)**:
+- **Reference builds**: the library in `guides/`, managed with [pob_guides.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_guides.py). **No single build is the standard**: before recommending a direction, run `compare` and say how many of the comparable builds make that choice.
+  - `https://poe.ninja/poe2/pob/2fb89` (Redviles) is **one entry** in that library, not the target to copy. With fewer than 3 comparable builds, say so instead of calling something a trend.
+- **Background reading (Redviles, one player's view)**:
   - Build Guide: `https://youtu.be/I4kodonjdi0`
   - Update (2-3x More Damage): `https://youtu.be/sAtE28mheuk`
 - **Mobalytics Guide**: `https://mobalytics.gg/poe-2/profile/redviles-imzuh6/builds/1-0-ignite-grenade-gemling-5d-1000-d`
@@ -68,9 +69,23 @@
   - `python3 pob_sim.py whatif <build> [--spec <scenarios.json> | inline flags]`: Clean real-object simulations (`replaceItems`, `setRunes`, `setCatalyst`, `setAnoint`, `setGems`, `setTree`) — **zero `customMods` item-replacement hacks**.
   - `python3 pob_sim.py supports <build> [--skill "<Name>"]`: Marginal support contribution + 1-for-1 swaps (including same-family Tier I/II/III swaps).
   - `python3 pob_sim.py tree <build>`: `allocMode`-aware (`Main`/`WS1`/`WS2`) + `From Nothing` passive optimizer and connectivity-verified refunds.
-- Use [pob_advisor.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_advisor.py) for full build audits and live Trade2 ROI market scanning (`--no-trade` for offline scan).
-- Run `python3 tests/verify_engine.py` after any engine change (~30s, 6 independent tests in parallel; pass a name such as `test_2` to run one). Builds used by the tests live in `tests/fixtures/`.
+- Use [pob_advisor.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_advisor.py) for a full build audit (`--no-trade` for offline; without it, it also runs the trade search below).
+- After any change run both: `python3 tests/verify_engine.py` (~35s) and `python3 tests/verify_trade.py` (~10s, offline). Pass a name such as `test_2` to run one. Fixtures live in `tests/fixtures/`.
+- `whatif` **fails** (exit 1, `ERROR`) when a gem, node, slot or anoint does not exist, and says `CHECK WARNING` for more than 5 supports, extra passive points or mods PoB does not count. Never report such a row as a result.
 - **Reading results**:
   - `0%` in `tree` / `supports` only means no effect on the primary metric or EHP. Cooldown, AoE, extra projectiles, movement and immunities are **not** scored — never recommend refunding them on that basis alone.
   - `ComboIgniteDPS` is a model for comparing setups, not an in-game DPS reading.
   - When sweeping one build in Lua, pass `metricRef = baseState.primaryMetric` to `evaluateBuildState` so every delta compares the same metric of the same skill.
+
+## 4. Trade Search ([pob_trade.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_trade.py)) — every build
+- `python3 pob_trade.py <build> --budget "2 div" [--slots Ring,Gloves] [--require "Boots: movement speed >= 30"] [--mode dps|balanced|tank] [--config my_trade.json]`
+- Settings per slot (budget, required / excluded / any-of stats, weights, rarity, base, item level, corrupted, listing age): copy [trade_config.example.json](file:///Users/saksornyoothong-in/Documents/path-of-exiles/trade_config.example.json). Unknown names are errors, never ignored. Find stat names with `--find-stat "words"`; preview the queries with `--dry-run`; re-rank the last search with `--reuse`.
+- **Links**: "exact item" opens a search that was checked to contain that item; "found by this search" opens the exact query that found it. Only give the user links printed by the tool; never build one by hand.
+- Items without a known price are left out of the ranking and counted in the report. The ranking uses the build's primary metric and EHP, **never** standalone `Incendiary Shot` DPS.
+- The site limits searches per IP. If the report says `NOT SEARCHED`, that slot has **no result**: say so and run it again later with `--slots`. Do not work around the limit.
+- Without a login a query holds about 4 weighted stats. The user may set `POESESSID` in their own shell for bigger queries; never ask for it in chat, print it or write it to a file.
+
+## 5. Build Library ([pob_guides.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_guides.py)) — every build
+- `add <link> <link> ...` or `add --from-file links.txt` (one `<source> | <label>` per line): poe.ninja/poe2/pob, pobb.in, maxroll and poe2db links, PoB codes or files. A poe.ninja **character page** cannot be fetched by script: export the PoB from the page and use that link or code.
+- `list`, `remove <id>`, `compare <build> [--simulate]`: what most builds share, where they split, what only yours has, and what their choices do on your build.
+- Each build keeps its author's enemy and buff settings, so compare choices first and DPS numbers only roughly.

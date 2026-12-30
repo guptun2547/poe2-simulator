@@ -428,6 +428,8 @@ def test_5_advisor_and_eval(tmp_path: Path) -> None:
     assert_true(eval_rows["clean_ring"]["parsedOk"] and len(eval_rows["clean_ring"].get("hazards") or []) == 0, f"Clean ring unexpected hazards: {eval_rows['clean_ring']}")
     assert_true(eval_rows["fire_ring"]["parsedOk"] and any(h["code"] == "BABY_IGNITE_HAZARD" for h in eval_rows["fire_ring"].get("hazards") or []), f"Flat-fire ring missing BABY_IGNITE_HAZARD: {eval_rows['fire_ring']}")
     assert_true(not eval_rows["fire_ring"]["dropInSafe"], "Flat-fire ring must not be dropInSafe on Encroaching Ground!")
+    assert_true(abs(eval_rows["clean_ring"]["dTotalEHP"]) < 60 and eval_rows["clean_ring"]["TotalEHP"] > 1000, f"EHP was not calculated: {eval_rows['clean_ring']['TotalEHP']}")
+    assert_true(any(abs(r["dTotalEHP"]) < 60 and r["dTotalEHP"] != 0 for r in analysis["statSensitivity"]), "Stat sensitivity must see EHP")
     print("  PASS: pob_advisor.py clean & pob_eval_items.lua caught BABY_IGNITE_HAZARD cleanly")
 
 

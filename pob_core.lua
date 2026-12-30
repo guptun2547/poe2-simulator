@@ -3,6 +3,7 @@
 -- Requires cwd = vendor/PathOfBuilding-PoE2/src and LUA_PATH set appropriately.
 
 local dkjson = require("dkjson")
+local bor = require("bit").bor
 
 local M = {}
 M.VERSION = "2.0.0-poe2-1.0.1"
@@ -127,6 +128,87 @@ local function patchBuildCalcsWeaponSetBuffs()
 	end
 end
 
+local function normStat(text)
+	return (tostring(text or ""):lower():gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+end
+
+-- Exports made before quest rewards became passives keep the reward choices in <Config> and say nothing about the
+-- fixed rewards (spirit skulls, resistances, life). This PoB ignores both, so allocate the matching passives.
+function M.restoreLegacyQuests()
+	local chosen, found = {}, false
+	for key, value in pairs((build.configTab and build.configTab.input) or {}) do
+		if tostring(key):match("^questAct") then
+			found = true
+			if type(value) == "string" then
+				for line in (value .. "\n"):gmatch("([^\n]*)\n") do
+					if #normStat(line) > 0 then chosen[normStat(line)] = true end
+				end
+			end
+		end
+	end
+	if not found then return nil end
+	for _, node in pairs(build.spec.allocNodes) do
+		if node.isQuestReward then return nil end
+	end
+	local function allChosen(stats)
+		if #(stats or {}) == 0 then return false end
+		for _, st in ipairs(stats) do
+			if not chosen[normStat(st)] then return false end
+		end
+		return true
+	end
+	-- Rewards every character gets. The optional "Boon" rewards are left out: old exports never mention them.
+	local fixed = {
+		["Gembloom Skull"] = true, ["Gemrot Skull"] = true, ["Gemcrust Skull"] = true, ["The Flame Core"] = true,
+		["Sisters of Garukhan"] = true, ["Head of the Winter Wolf"] = true, ["Candlemass' Essence"] = true,
+		["Mysterious Vial"] = true, ["Eye of Hinekora"] = true,
+	}
+	local restored = {}
+	local function alloc(id)
+		local node = build.spec.nodes[id]
+		node.alloc = true
+		node.allocMode = 0
+		build.spec.allocNodes[id] = node
+		table.insert(restored, node.dn)
+	end
+	for id, node in pairs(build.spec.nodes) do
+		if node.isQuestReward then
+			if #(node.options or {}) > 0 then
+				for _, opt in ipairs(node.options) do
+					if allChosen(opt.sd or opt.stats) and build.spec:SwitchVariantNode(id, opt.effectId) then
+						alloc(id)
+						break
+					end
+				end
+			elseif fixed[node.dn] or allChosen(node.sd) then
+				alloc(id)
+			end
+		end
+	end
+	table.sort(restored)
+	return restored
+end
+
+-- Compare the stats stored in the export with what this engine computes for the untouched build.
+function M.checkExport(xmlText)
+	local out = build.calcsTab.mainOutput or {}
+	local res = { compared = 0, different = 0, mismatches = {} }
+	for tag in xmlText:gmatch("<PlayerStat[^>]*>") do
+		local stat, val = tag:match('stat="([^"]+)"'), tonumber(tag:match('value="([^"]+)"'))
+		local mine = stat and tonumber(out[stat])
+		-- "Spec:" entries only say which part of the tree a bonus came from; old exports file quest rewards elsewhere
+		if val and mine and not stat:match("^Spec:") and val == val and math.abs(val) ~= math.huge then
+			res.compared = res.compared + 1
+			if math.abs(val - mine) > math.max(0.05, math.abs(val) * 0.005) then
+				res.different = res.different + 1
+				table.insert(res.mismatches, { stat = stat, export = M.roundNum(val, 2), engine = M.roundNum(mine, 2) })
+			end
+		end
+	end
+	table.sort(res.mismatches, function(a, b) return a.stat < b.stat end)
+	return res
+end
+
 function M.initBuild(xmlText, options)
 	options = options or {}
 	M.patchPoE2RuntimeData()
@@ -152,13 +234,18 @@ function M.initBuild(xmlText, options)
 		build.configTab:SetActiveConfigSet(options.configSetId)
 	end
 
+	local restoredQuests = M.restoreLegacyQuests()
+
 	build.itemsTab:PopulateSlots()
 	build.itemsTab:UpdateSockets()
 	build.spec:BuildAllDependsAndPaths()
 	build.configTab:BuildModList()
 	build.calcsTab:BuildOutput()
 
+	local overridden = targetSpec ~= xmlActiveSpec or options.skillSetId or options.itemSetId or options.configSetId
 	return {
+		restoredQuests = restoredQuests,
+		exportCheck = not overridden and M.checkExport(xmlText) or nil,
 		activeSpec = build.treeTab and build.treeTab.activeSpec or 1,
 		xmlActiveSpec = xmlActiveSpec,
 		specCount = build.treeTab and build.treeTab.specList and #build.treeTab.specList or 1,
@@ -533,6 +620,7 @@ function M.findGemDataByName(gemName, wantSupport)
 	if not gemName or #trim(gemName) == 0 then return nil, nil end
 	local needle = trim(gemName):lower()
 	local bestId, bestData = nil, nil
+	local partial = {}
 	for gemId, gemData in pairs(build.data.gems or {}) do
 		local ge = gemData.grantedEffect
 		if ge and not ge.hidden and not ge.fromItem and not ge.fromTree and not gemData.uniqueTriggered then
@@ -542,13 +630,44 @@ function M.findGemDataByName(gemName, wantSupport)
 				if gn == needle then
 					return gemId, gemData
 				end
-				if not bestData and gn:find(needle, 1, true) then
+				if gn:find(needle, 1, true) then
 					bestId, bestData = gemId, gemData
+					partial[gemData.name] = true
 				end
 			end
 		end
 	end
-	return bestId, bestData
+	-- A partial name only counts when it can mean exactly one gem
+	local names = {}
+	for n in pairs(partial) do table.insert(names, n) end
+	table.sort(names)
+	if #names == 1 then return bestId, bestData end
+	return nil, nil, names
+end
+
+local function didYouMean(names)
+	if not names or #names == 0 then return "" end
+	return " (did you mean: " .. table.concat(names, ", ", 1, math.min(6, #names)) .. "?)"
+end
+
+local MAX_SUPPORTS = 5
+local function countSupports(group)
+	local n = 0
+	for _, g in ipairs(group.gemList or {}) do
+		local ge = g.grantedEffect or (g.gemData and g.gemData.grantedEffect)
+		if ge and ge.support and g.enabled ~= false then n = n + 1 end
+	end
+	return n
+end
+
+local function findNotableByName(name)
+	local needle = trim(name):lower()
+	for _, node in pairs(build.spec.tree.nodes) do
+		if (node.type == "Notable" or node.type == "Keystone") and tostring(node.dn or ""):lower() == needle then
+			return node
+		end
+	end
+	return nil
 end
 
 local function findSocketGroup(spec)
@@ -571,9 +690,14 @@ local function findSocketGroup(spec)
 	return nil, nil
 end
 
+-- errors: part of the request could not be applied, so the result does not answer the question that was asked.
+-- warnings: applied, but not free or not possible in game as is.
 function M.applyMutations(mutations)
-	local log = { applied = {}, warnings = {} }
+	local log = { applied = {}, warnings = {}, errors = {} }
 	if not mutations then return log end
+	local pointsBefore = build.spec:CountAllocNodes()
+	local supportsBefore = {}
+	for _, group in ipairs(build.skillsTab.socketGroupList or {}) do supportsBefore[group] = countSupports(group) end
 
 	local function equipBuiltItem(slot, item)
 		build.itemsTab:AddItem(item, true)
@@ -604,7 +728,7 @@ function M.applyMutations(mutations)
 				build.spec.allocNodes[id] = node
 				table.insert(log.applied, string.format("treeAdd:%s(ws%d)", tostring(node.dn or id), node.allocMode))
 			else
-				table.insert(log.warnings, "Unknown tree nodeId: " .. tostring(id))
+				table.insert(log.errors, "Unknown tree nodeId: " .. tostring(id))
 			end
 		end
 		for nid, mode in pairs(tSpec.setAllocMode or {}) do
@@ -625,7 +749,7 @@ function M.applyMutations(mutations)
 			slot:SetSelItemId(0)
 			table.insert(log.applied, "unequip:" .. slot.slotName)
 		else
-			table.insert(log.warnings, "Unknown slot for unequip: " .. tostring(slotKey))
+			table.insert(log.errors, "Unknown slot for unequip: " .. tostring(slotKey))
 		end
 	end
 
@@ -633,7 +757,7 @@ function M.applyMutations(mutations)
 	for _, spec in ipairs(mutations.replaceItems or {}) do
 		local slot, isJewel = M.resolveSlot(spec.slotName)
 		if not slot then
-			table.insert(log.warnings, "Unknown slot: " .. tostring(spec.slotName))
+			table.insert(log.errors, "Unknown slot: " .. tostring(spec.slotName))
 		else
 			local prevItem = slot.selItemId and slot.selItemId > 0 and build.itemsTab.items[slot.selItemId] or nil
 			local rawText = tostring(spec.rawText or "")
@@ -643,8 +767,17 @@ function M.applyMutations(mutations)
 			else
 				local okFirst, tempItem = pcall(function() return new("Item"):Item(rawText) end)
 				if not okFirst or not tempItem or not tempItem.base then
-					table.insert(log.warnings, "Failed to parse item for " .. slot.slotName)
+					table.insert(log.errors, "Failed to parse item for " .. slot.slotName)
 				else
+					local unparsed = {}
+					for _, listName in ipairs({ "explicitModLines", "implicitModLines", "enchantModLines" }) do
+						for _, ml in ipairs(tempItem[listName] or {}) do
+							if ml.extra or #(ml.modList or {}) == 0 then table.insert(unparsed, (M.stripColors(ml.line or ""))) end
+						end
+					end
+					if #unparsed > 0 then
+						table.insert(log.warnings, "Mods on " .. slot.slotName .. " that PoB does not count: " .. table.concat(unparsed, "; "))
+					end
 					local finalRaw = rawText
 					if spec.preserveRunes and prevItem and prevItem.runes and #prevItem.runes > 0 and not tempItem.corrupted and #(tempItem.sockets or {}) > 0 then
 						local copyRunes = {}
@@ -712,10 +845,10 @@ function M.applyMutations(mutations)
 				equipBuiltItem(slot, newItem)
 				table.insert(log.applied, "runes:" .. slot.slotName)
 			else
-				table.insert(log.warnings, "Failed setting runes on " .. slot.slotName)
+				table.insert(log.errors, "Failed setting runes on " .. slot.slotName)
 			end
 		else
-			table.insert(log.warnings, "No equipped item for setRunes in " .. tostring(spec.slotName))
+			table.insert(log.errors, "No equipped item for setRunes in " .. tostring(spec.slotName))
 		end
 	end
 
@@ -728,7 +861,7 @@ function M.applyMutations(mutations)
 			local qual = tonumber(spec.quality)
 			if qual == nil then qual = (catIdx == 0) and 0 or 20 end
 			if catIdx == nil then
-				table.insert(log.warnings, "Unknown catalyst: " .. tostring(spec.catalyst))
+				table.insert(log.errors, "Unknown catalyst: " .. tostring(spec.catalyst))
 			else
 				local cloned = new("Item"):Item(curItem.raw)
 				if catIdx == 0 or qual <= 0 then
@@ -743,7 +876,7 @@ function M.applyMutations(mutations)
 				table.insert(log.applied, string.format("catalyst:%s -> %s (%d%%)", slot.slotName, CATALYST_NAMES[catIdx] or "None", qual))
 			end
 		else
-			table.insert(log.warnings, "No equipped item for setCatalyst in " .. tostring(spec.slotName))
+			table.insert(log.errors, "No equipped item for setCatalyst in " .. tostring(spec.slotName))
 		end
 	end
 
@@ -760,7 +893,13 @@ function M.applyMutations(mutations)
 				end
 			end
 			local notable = trim(spec.notable or "")
-			if #notable > 0 and notable:lower() ~= "none" then
+			local plain = notable:gsub("^Allocates%s+", "")
+			local isNone = #notable == 0 or notable:lower() == "none"
+			if not isNone and not findNotableByName(plain) then
+				table.insert(log.errors, "Unknown notable for anoint: " .. plain)
+				goto continueAnoint
+			end
+			if not isNone then
 				local lineTxt = notable:match("^Allocates ") and notable or ("Allocates " .. notable)
 				table.insert(newEnchants, { line = lineTxt, enchant = true })
 			end
@@ -768,7 +907,10 @@ function M.applyMutations(mutations)
 			cloned:BuildAndParseRaw()
 			equipBuiltItem(slot, cloned)
 			table.insert(log.applied, "anoint:" .. slot.slotName .. " -> " .. notable)
+		else
+			table.insert(log.errors, "No equipped item to anoint in " .. tostring(spec.slotName or "Amulet"))
 		end
+		::continueAnoint::
 	end
 
 	-- 6. setGems
@@ -776,7 +918,7 @@ function M.applyMutations(mutations)
 	for _, spec in ipairs(mutations.setGems or {}) do
 		local gIdx, group = findSocketGroup(spec)
 		if not group then
-			table.insert(log.warnings, "Socket group not found for skill: " .. tostring(spec.skillName or spec.groupIndex))
+			table.insert(log.errors, "Socket group not found for skill: " .. tostring(spec.skillName or spec.groupIndex))
 		else
 			if spec.set1 ~= nil then group.set1 = spec.set1 end
 			if spec.set2 ~= nil then group.set2 = spec.set2 end
@@ -803,16 +945,16 @@ function M.applyMutations(mutations)
 					if spec.gemEnabled ~= nil then targetGem.enabled = spec.gemEnabled end
 					table.insert(log.applied, "gemStat:" .. (targetGem.nameSpec or "?") .. " Lv" .. tostring((targetGem.level or 1) + (targetGem.corruptLevel or 0)) .. " Q" .. tostring(targetGem.quality or 0))
 				else
-					table.insert(log.warnings, "Gem not found inside group: " .. tostring(spec.gemName))
+					table.insert(log.errors, "Gem not found inside group: " .. tostring(spec.gemName))
 				end
 			end
 
 			-- Swap support 1-for-1
 			if type(spec.swapSupport) == "table" then
 				local fromName = trim(spec.swapSupport.from or ""):lower()
-				local toId, toData = M.findGemDataByName(spec.swapSupport.to, true)
+				local toId, toData, similar = M.findGemDataByName(spec.swapSupport.to, true)
 				if not toData then
-					table.insert(log.warnings, "Replacement support not found: " .. tostring(spec.swapSupport.to))
+					table.insert(log.errors, "Replacement support not found: " .. tostring(spec.swapSupport.to) .. didYouMean(similar))
 				else
 					local replaced = false
 					for idx, g in ipairs(group.gemList or {}) do
@@ -840,7 +982,7 @@ function M.applyMutations(mutations)
 						end
 					end
 					if not replaced then
-						table.insert(log.warnings, "Support to replace not found in " .. M.getGroupSkillName(group) .. ": " .. tostring(spec.swapSupport.from))
+						table.insert(log.errors, "Support to replace not found in " .. M.getGroupSkillName(group) .. ": " .. tostring(spec.swapSupport.from))
 					end
 				end
 			end
@@ -848,7 +990,7 @@ function M.applyMutations(mutations)
 			-- Add support
 			if type(spec.addSupport) == "table" or type(spec.addSupport) == "string" then
 				local sObj = type(spec.addSupport) == "table" and spec.addSupport or { name = spec.addSupport }
-				local toId, toData = M.findGemDataByName(sObj.name, true)
+				local toId, toData, similar = M.findGemDataByName(sObj.name, true)
 				if toData then
 					table.insert(group.gemList, {
 						level = tonumber(sObj.level) or toData.naturalMaxLevel or 1,
@@ -867,13 +1009,14 @@ function M.applyMutations(mutations)
 					})
 					table.insert(log.applied, "addSupport:" .. M.getGroupSkillName(group) .. " +" .. toData.name)
 				else
-					table.insert(log.warnings, "Support not found for addSupport: " .. tostring(sObj.name))
+					table.insert(log.errors, "Support not found for addSupport: " .. tostring(sObj.name) .. didYouMean(similar))
 				end
 			end
 
 			-- Remove support
 			if spec.removeSupport then
 				local rName = trim(spec.removeSupport):lower()
+				local removed = false
 				for idx = #(group.gemList or {}), 1, -1 do
 					local g = group.gemList[idx]
 					local ge = g.grantedEffect or (g.gemData and g.gemData.grantedEffect)
@@ -881,8 +1024,12 @@ function M.applyMutations(mutations)
 					if ge and ge.support and (n == rName or n:find(rName, 1, true)) then
 						table.remove(group.gemList, idx)
 						table.insert(log.applied, "removeSupport:" .. M.getGroupSkillName(group) .. " -" .. (g.nameSpec or rName))
+						removed = true
 						break
 					end
+				end
+				if not removed then
+					table.insert(log.errors, "Support to remove not found in " .. M.getGroupSkillName(group) .. ": " .. tostring(spec.removeSupport))
 				end
 			end
 
@@ -891,6 +1038,10 @@ function M.applyMutations(mutations)
 	end
 	for group, _ in pairs(touchedGroups) do
 		build.skillsTab:ProcessSocketGroup(group)
+		local n = countSupports(group)
+		if n > MAX_SUPPORTS and n > (supportsBefore[group] or 0) then
+			table.insert(log.warnings, string.format("%s now has %d supports; a skill gem holds %d", M.getGroupSkillName(group), n, MAX_SUPPORTS))
+		end
 	end
 
 	build.itemsTab:PopulateSlots()
@@ -898,6 +1049,20 @@ function M.applyMutations(mutations)
 	build.spec:BuildAllDependsAndPaths()
 	build.configTab:BuildModList()
 	build.calcsTab:BuildOutput()
+
+	if type(mutations.setTree) == "table" then
+		for _, entry in ipairs(mutations.setTree.add or {}) do
+			local id = type(entry) == "table" and tonumber(entry.id) or tonumber(entry)
+			local node = id and build.spec.nodes[id]
+			if node and not build.spec.allocNodes[id] then
+				table.insert(log.errors, string.format("%s (%d) is not connected to the tree; add its path too", tostring(node.dn), id))
+			end
+		end
+		local extra = build.spec:CountAllocNodes() - pointsBefore
+		if extra > 0 then
+			table.insert(log.warnings, string.format("Uses %d more passive point%s than the baseline", extra, extra == 1 and "" or "s"))
+		end
+	end
 
 	return log
 end
@@ -1335,11 +1500,12 @@ function M.evaluateBuildState(options)
 	local ws1, ws2, gemColors, breaks = nil, nil, nil, {}
 	if not options.skipDefence then
 		local env1 = initDefenceEnv(repGroup1, 1)
-		getCalcs().perform(env1, fast)
+		-- The second argument skips EHP: "fast" must not, or every item would seem to cost 100% EHP
+		getCalcs().perform(env1)
 		ws1 = extractWsDefenceSnapshot(env1.player.output or {})
 
 		local env2 = initDefenceEnv(repGroup2, 2)
-		getCalcs().perform(env2, fast)
+		getCalcs().perform(env2)
 		ws2 = extractWsDefenceSnapshot(env2.player.output or {})
 
 		gemColors = computeGemColorSummary(env1)

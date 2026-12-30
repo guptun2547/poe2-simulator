@@ -57,7 +57,16 @@ local result = {
 	tradeQueries = {},
 }
 
+-- options.sections (list of stage names) limits the scan, e.g. a trade search does not need the tree optimizer
+local wantedStages = nil
+if type(options.sections) == "table" and #options.sections > 0 then
+	wantedStages = {}
+	for _, name in ipairs(options.sections) do wantedStages[name] = true end
+end
+
 local function safeRun(name, fn)
+	if wantedStages and not wantedStages[name] then return end
+	if options.skipTrade and name == "generateTradeQueries" then return end
 	local ok, err = xpcall(fn, debug.traceback)
 	if not ok then
 		io.stderr:write("[WARN] " .. name .. " failed: " .. tostring(err) .. "\n")
@@ -312,7 +321,7 @@ safeRun("scanSlotContributions", function()
 		local breaks = (okR and remOut) and checkFastBreaks(remOut) or {}
 
 		local modBreakdown, deadMods = {}, {}
-		if item.rarity == "RARE" and item.explicitModLines and #item.explicitModLines > 0 then
+		if not options.skipModBreakdown and item.rarity == "RARE" and item.explicitModLines and #item.explicitModLines > 0 then
 			for k, ml in ipairs(item.explicitModLines) do
 				local modText = core.stripColors(ml.line or "")
 				local okClone, modRemoved = pcall(cloneItemWithoutExplicit, item, k)
@@ -339,7 +348,26 @@ safeRun("scanSlotContributions", function()
 			end
 		end
 
+		local modLines = {}
+		for _, listName in ipairs({ "implicitModLines", "explicitModLines" }) do
+			for _, ml in ipairs(item[listName] or {}) do table.insert(modLines, (core.stripColors(ml.line or ""))) end
+		end
+		local lost = nil
+		if okR and remOut then
+			lost = {}
+			for key, res in pairs({ fire = "FireResist", cold = "ColdResist", lightning = "LightningResist" }) do
+				if (baseRepWs[res] or 0) >= 75 and (remOut[res] or 0) < 75 then lost[key] = 75 - remOut[res] end
+			end
+			for key, attr in pairs({ strength = "Str", dexterity = "Dex", intelligence = "Int" }) do
+				local short = (remOut["Req" .. attr] or 0) - (remOut[attr] or 0)
+				if short > 0 and (baseRepWs[attr] or 0) >= (baseRepWs["Req" .. attr] or 0) then lost[key] = short end
+			end
+			for key, value in pairs(lost) do lost[key] = math.ceil(value) end
+		end
+
 		table.insert(result.slotContributions, {
+			modLines = modLines,
+			mustReplace = lost,
 			slotName = slot.slotName,
 			nodeId = entry.nodeId,
 			itemName = item.name or item.baseName,
@@ -787,99 +815,89 @@ safeRun("generateTradeQueries", function()
 		end
 	end
 
-	-- Weights are measured on PoB2's main skill: point it at the skill (and statSet) that carries the primary metric
-	local pm = baseState.primaryMetric or {}
-	local tradeGroupIdx = tonumber(options.mainSocketGroup) or pm.groupIndex
-	local tradeGroup = tradeGroupIdx and build.skillsTab.socketGroupList[tradeGroupIdx]
-	if tradeGroup then
-		local ag = core.getGroupPrimaryActiveGem(tradeGroup)
-		local ge = core.getPrimaryGrantedEffect(tradeGroup, ag)
-		if ag and ge and pm.statSetIndex and tradeGroupIdx == pm.groupIndex then
-			ag.statSet = ag.statSet or {}
-			ag.statSet[ge.id] = pm.statSetIndex
-			build.skillsTab:ProcessSocketGroup(tradeGroup)
-		end
-		build.mainSocketGroup = tradeGroupIdx
-		build.calcsTab:BuildOutput()
+	-- Weights come from the build's own primary metric (the oil + detonator combo included), not from PoB2's main skill:
+	-- the generator only needs an output table holding the stats named in statWeights.
+	local tradeGroupIdx = tonumber(options.mainSocketGroup)
+	local fastEv = core.createFastMetricEvaluator(baseState, tradeGroupIdx and { groupIndex = tradeGroupIdx, metric = "CombinedDPS" } or nil)
+	local fastOpts = { nodeAlloc = true, requirementsItems = false, requirementsGems = true, skipEHP = false }
+	local function calcFunc(override)
+		local val, minEHP = fastEv.eval(override, fastOpts)
+		return { CombinedDPS = val or 0, TotalEHP = minEHP or 0 }
 	end
+	local baseOut = calcFunc({})
+	local calcsTab = build.calcsTab
+	calcsTab.GetMiscCalculator = function() return calcFunc, baseOut end
 
-	local pobStat = "CombinedDPS"
-	local pmName = baseState.primaryMetric and baseState.primaryMetric.name or "CombinedDPS"
-	if pmName == "ComboIgniteDPS" or pmName == "WithIgniteDPS" then pobStat = "WithIgniteDPS"
-	elseif pmName == "TotalDotDPS" then pobStat = "TotalDotDPS"
-	elseif pmName == "FullDPS" then pobStat = "FullDPS" end
+	local MODE_WEIGHTS = {
+		dps = { 1.0, 0.1 },
+		balanced = { 1.0, 0.5 },
+		tank = { 0.4, 1.0 },
+	}
+	local mw = MODE_WEIGHTS[options.mode or "balanced"] or MODE_WEIGHTS.balanced
+	local statWeights = { { stat = "CombinedDPS", weightMult = mw[1] }, { stat = "TotalEHP", weightMult = mw[2] } }
 
-	local function runSlotQuery(label, budgetLabel, slot, opts)
-		local entry = { label = label, slotName = slot and slot.slotName or "?", budgetLabel = budgetLabel, topWeights = {}, queryTable = nil, error = nil }
-		if not slot then entry.error = "Slot not found" return entry end
+	local tradeHelpers = LoadModule("Classes/TradeHelpers")
+	local function runSlotQuery(slot, isJewel)
+		local item = build.itemsTab.items[slot.selItemId]
+		local entry = { slotName = slot.slotName, itemName = item.name or item.baseName, baseName = item.baseName, rarity = item.rarity, topWeights = {} }
+		entry.category = tradeHelpers.getTradeCategory(slot.slotName, item)
 		qg.lastMaxPrice, qg.lastMaxPriceTypeIndex, qg.lastMaxLevel, qg.tradeTypeIndex = nil, nil, nil, 1
-		local capturedTable, capturedErr
-		qg.requesterCallback = function(_, queryTable, errMsg) capturedTable, capturedErr = queryTable, errMsg end
-		qg:StartQuery(slot, opts)
+		qg.modWeights = {}
+		local capturedErr
+		qg.requesterCallback = function(_, _, errMsg) capturedErr = errMsg end
+		qg:StartQuery(slot, {
+			jewelType = isJewel and (item.base and item.base.subType == "Radius" and "Radius" or "Base") or nil,
+			includeCorrupted = false, includeMirrored = false, includeRunes = false, statWeights = statWeights,
+		})
 		while qg.calcContext and qg.calcContext.co do qg:OnFrame() end
-		entry.queryTable, entry.error = capturedTable, capturedErr
-		for i = 1, math.min(10, #(qg.modWeights or {})) do
-			local mw = qg.modWeights[i]
+		entry.error = capturedErr
+		for i = 1, math.min(25, #(qg.modWeights or {})) do
+			local w = qg.modWeights[i]
 			table.insert(entry.topWeights, {
-				id = mw.tradeModId,
-				label = modIdToText[mw.tradeModId] or mw.tradeModId,
-				weight = core.roundNum(mw.weight or 0, 2),
-				meanStatDiff = core.roundNum(mw.meanStatDiff or 0, 2),
+				id = w.tradeModId,
+				label = modIdToText[w.tradeModId] or w.tradeModId,
+				weight = core.roundNum(w.weight or 0, 3),
+				typicalGainPct = core.roundNum((w.meanStatDiff or 0) / 10, 2),
 			})
 		end
+		if #entry.topWeights == 0 and not entry.error then entry.error = "No mod on this slot improves the build" end
 		return entry
 	end
 
-	local jewelSlots = {}
-	for _, nodeId in ipairs(build.itemsTab.activeSocketList or {}) do
-		local jSlot = build.itemsTab.sockets[nodeId]
-		if jSlot and jSlot.selItemId and jSlot.selItemId > 0 then
-			table.insert(jewelSlots, { nodeId = nodeId, slot = jSlot, item = build.itemsTab.items[jSlot.selItemId] })
-		end
+	local wantedSlots = nil
+	if type(options.tradeSlots) == "table" and #options.tradeSlots > 0 then
+		wantedSlots = {}
+		for _, name in ipairs(options.tradeSlots) do wantedSlots[tostring(name):lower()] = true end
 	end
-	if #jewelSlots > 0 then
-		local chosen, bestLost = jewelSlots[1], 999999
-		for _, js in ipairs(jewelSlots) do
-			for _, sc in ipairs(result.slotContributions) do
-				if sc.nodeId == js.nodeId then
-					local lost = math.abs(sc.dPrimaryMetric or 0)
-					if lost < bestLost then bestLost = lost chosen = js end
-				end
-			end
-		end
-		table.insert(result.tradeQueries, runSlotQuery(
-			string.format("Jewel Replacement (%s / Socket %d)", chosen.item and (chosen.item.name or chosen.item.baseName) or "Jewel", chosen.nodeId),
-			"Max 30 Exalted", chosen.slot,
-			{ jewelType = "Base", includeCorrupted = true, includeMirrored = false, maxPrice = 30, maxPriceType = "exalted", statWeights = { { stat = pobStat, weightMult = 1.0 }, { stat = "TotalEHP", weightMult = 0.25 } } }
-		))
+	local function isWanted(slotName)
+		if not wantedSlots then return true end
+		local low = slotName:lower()
+		return wantedSlots[low] or wantedSlots[(low:gsub("%s+%d+$", ""))] or (low:match("^weapon") and wantedSlots["weapon"]) or false
 	end
 
-	local slotConfigs = {
-		{ label = "Ring 2 Upgrade", slotName = "Ring 2", budget = "Max 50 Exalted", maxPrice = 50, cur = "exalted", weights = { { stat = pobStat, weightMult = 1.0 }, { stat = "TotalEHP", weightMult = 0.35 } } },
-		{ label = "Ring 1 Upgrade", slotName = "Ring 1", budget = "Max 50 Exalted", maxPrice = 50, cur = "exalted", weights = { { stat = pobStat, weightMult = 1.0 }, { stat = "TotalEHP", weightMult = 0.35 } } },
-		{ label = "Gloves Upgrade", slotName = "Gloves", budget = "Max 50 Exalted", maxPrice = 50, cur = "exalted", weights = { { stat = pobStat, weightMult = 1.0 }, { stat = "TotalEHP", weightMult = 0.35 } } },
-		{ label = "Helmet Upgrade", slotName = "Helmet", budget = "Max 50 Exalted", maxPrice = 50, cur = "exalted", weights = { { stat = "TotalEHP", weightMult = 0.7 }, { stat = pobStat, weightMult = 0.6 } } },
-		{ label = "Amulet Upgrade", slotName = "Amulet", budget = "Max 3 Divine", maxPrice = 3, cur = "divine", weights = { { stat = pobStat, weightMult = 1.0 }, { stat = "TotalEHP", weightMult = 0.35 } } },
-	}
-	local primGroup = build.skillsTab.socketGroupList[(baseState.primaryMetric and baseState.primaryMetric.detonatorGroupIndex) or baseState.bestSkillGroupIndex]
-	local activeWs = primGroup and (primGroup.set2 ~= false and primGroup.set1 == false and 2 or 1) or 1
-	local weaponSlotName = (activeWs == 2 and build.itemsTab.slots["Weapon 1 Swap"] and build.itemsTab.slots["Weapon 1 Swap"].selItemId > 0) and "Weapon 1 Swap" or "Weapon 1"
-	table.insert(slotConfigs, {
-		label = "Weapon Upgrade (" .. weaponSlotName .. ")",
-		slotName = weaponSlotName,
-		budget = "Max 5 Divine", maxPrice = 5, cur = "divine",
-		weights = { { stat = pobStat, weightMult = 1.0 } },
-	})
-
-	for _, sc in ipairs(slotConfigs) do
-		local slot = build.itemsTab.slots[sc.slotName]
-		if slot and slot.selItemId and slot.selItemId > 0 then
-			table.insert(result.tradeQueries, runSlotQuery(sc.label, sc.budget, slot, {
-				includeCorrupted = false, includeMirrored = false, includeRunes = false,
-				maxPrice = sc.maxPrice, maxPriceType = sc.cur, statWeights = sc.weights,
-			}))
+	-- One jewel socket is searched per run: the named one, otherwise the socket whose jewel does the least
+	local worstJewel, worstLoss = nil, nil
+	for _, sc in ipairs(result.slotContributions) do
+		if sc.nodeId and sc.rarity ~= "UNIQUE" then
+			local loss = math.abs(sc.dPrimaryMetric or 0) * mw[1] + math.abs(sc.dTotalEHP or 0) * mw[2]
+			local named = wantedSlots and wantedSlots[sc.slotName:lower()]
+			if named then loss = -1 end
+			if isWanted(sc.slotName) and (not worstLoss or loss < worstLoss) then worstJewel, worstLoss = sc.slotName, loss end
 		end
 	end
+
+	for _, entry in ipairs(core.collectEquippedSlots()) do
+		local name = entry.slot.slotName
+		local searchable = not (name:match("^Flask") or name:match("^Charm"))
+		-- A unique usually defines the build, so it is only searched when the slot is asked for by name
+		if entry.item.rarity == "UNIQUE" and not (wantedSlots and wantedSlots[name:lower()]) then searchable = false end
+		if entry.isJewel then searchable = searchable and name == worstJewel end
+		if searchable and isWanted(name) then
+			table.insert(result.tradeQueries, runSlotQuery(entry.slot, entry.isJewel))
+		end
+	end
+	calcsTab.GetMiscCalculator = nil
+	fastEv.cleanup()
 end)
 
 core.writeFile(outJsonPath, dkjson.encode(result, { indent = true }))

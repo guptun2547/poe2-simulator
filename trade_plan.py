@@ -1,0 +1,491 @@
+"""Turns a build analysis plus a search config into trade queries, runs them and collects the listed items."""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import trade_api
+from pob_common import CACHE_DIR
+
+DEFAULTS: dict[str, Any] = {
+    "league": "Conquerors of Wraeclast",
+    "realm": "poe2",
+    "mode": "balanced",  # dps | balanced | tank: how damage and EHP are weighed, in the queries and in the ranking
+    "listing": "securable",  # securable = instant buyout, online, available, any
+    "budget": "2 div",
+    "minPrice": None,
+    "listedWithin": None,  # 1hour 3hours 12hours 1day 3days 1week 2weeks 1month 2months
+    "maxRequiredLevel": None,  # default: the character's level
+    "minItemLevel": None,
+    "rarity": "nonunique",
+    "corrupted": None,  # true / false / null = both
+    "baseType": None,
+    "category": None,
+    "equipment": {},  # site filters such as {"ar": {"min": 200}, "rune_sockets": {"min": 2}}
+    "require": [],  # [{"stat": "fire resistance", "min": 30}]
+    "anyOf": None,  # {"min": 2, "stats": [...]}
+    "exclude": [],  # stats the item must not have
+    "weights": {},  # {"stat": weight} overrides or adds to the build's own weights; 0 removes a stat
+    "searches": ["best", "keep"],  # best = highest build value; keep = also replaces what the current item provides
+    "keepRequirements": True,
+    "results": 20,  # listings read per search (steps of 10)
+    "verifyTop": 10,  # recommended items whose own link is checked on the site
+    "slots": {},
+}
+GLOBAL_ONLY = {"league", "realm", "mode", "verifyTop", "slots"}
+SLOT_KEYS = (set(DEFAULTS) - GLOBAL_ONLY) | {"enabled"}
+SLOT_NAMES = [
+    "Weapon 1", "Weapon 2", "Weapon 1 Swap", "Weapon 2 Swap", "Helmet", "Body Armour", "Gloves", "Boots",
+    "Amulet", "Ring 1", "Ring 2", "Ring 3", "Belt",
+]
+SLOT_GROUPS = {"ring": "Ring", "weapon": "Weapon", "jewel": "Jewel"}
+SEARCH_KINDS = ("best", "keep", "custom")
+DEAD_STATS_PATH = CACHE_DIR / "trade_dead_stats.json"
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def canonical_slot(name: str) -> str:
+    low = " ".join(str(name).lower().split())
+    for slot in SLOT_NAMES:
+        if slot.lower() == low:
+            return slot
+    if low in SLOT_GROUPS:
+        return SLOT_GROUPS[low]
+    if re.fullmatch(r"jewel \d+", low):
+        return low.capitalize()
+    raise ConfigError(f"Unknown slot '{name}'. Use one of: {', '.join(SLOT_NAMES)}, Ring, Weapon, Jewel, Jewel <socket id>")
+
+
+def parse_require(text: str) -> tuple[str | None, dict[str, Any]]:
+    """'Boots: movement speed >= 30' -> ('Boots', filter). Without a slot the filter applies to every slot."""
+    slot, rest = None, text
+    if ":" in text:
+        slot, rest = text.split(":", 1)
+        slot = canonical_slot(slot)
+    m = re.fullmatch(r"\s*(.+?)\s*(?:(>=|<=|=)\s*(-?\d+(?:\.\d+)?))?\s*", rest)
+    if not m:
+        raise ConfigError(f"Cannot read the requirement '{text}'; write it like 'Boots: movement speed >= 30'")
+    out: dict[str, Any] = {"stat": m.group(1)}
+    if m.group(2):
+        value = float(m.group(3))
+        if m.group(2) in (">=", "="):
+            out["min"] = value
+        if m.group(2) in ("<=", "="):
+            out["max"] = value
+    return slot, out
+
+
+def _stat_entry(entry: Any, catalog: trade_api.TradeCatalog, where: str) -> dict[str, Any]:
+    if isinstance(entry, str):
+        entry = {"stat": entry}
+    if not isinstance(entry, dict) or not entry.get("stat"):
+        raise ConfigError(f"{where}: each stat needs a name, e.g. {{\"stat\": \"fire resistance\", \"min\": 30}}")
+    unknown = set(entry) - {"stat", "min", "max", "source"}
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(sorted(unknown))}")
+    try:
+        sid = catalog.resolve(str(entry["stat"]), entry.get("source") or "explicit")
+    except trade_api.UnknownStat as exc:
+        raise ConfigError(f"{where}: {exc}") from exc
+    out: dict[str, Any] = {"id": sid}
+    value = {k: entry[k] for k in ("min", "max") if entry.get(k) is not None}
+    if value:
+        out["value"] = value
+    return out
+
+
+def load_config(path: Path | None, overrides: dict[str, Any], catalog: trade_api.TradeCatalog) -> dict[str, Any]:
+    """Merge defaults, the config file and command line overrides, and reject anything the site would ignore."""
+    raw: dict[str, Any] = {}
+    if path:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Cannot read {path}: {exc}") from exc
+    raw = {k: v for k, v in raw.items() if not k.startswith("_")}
+    unknown = set(raw) - set(DEFAULTS)
+    if unknown:
+        raise ConfigError(f"Unknown setting(s): {', '.join(sorted(unknown))}. Known: {', '.join(DEFAULTS)}")
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg.update(copy.deepcopy(raw))
+    slots: dict[str, dict[str, Any]] = {}
+    for name, body in (raw.get("slots") or {}).items():
+        body = {k: v for k, v in (body or {}).items() if not k.startswith("_")}
+        bad = set(body) - SLOT_KEYS
+        if bad:
+            raise ConfigError(f"slots.{name}: unknown setting(s) {', '.join(sorted(bad))}. Known: {', '.join(sorted(SLOT_KEYS))}")
+        slots[canonical_slot(name)] = copy.deepcopy(body)
+    cfg["slots"] = slots
+    for key, value in overrides.items():
+        if key == "require":
+            for slot, entry in value:
+                target = cfg if slot is None else slots.setdefault(slot, {})
+                target["require"] = [*(target.get("require") or []), entry]
+        elif value is not None:
+            cfg[key] = value
+            if key in SLOT_KEYS:
+                for body in slots.values():
+                    body.pop(key, None)
+
+    if cfg["mode"] not in ("dps", "balanced", "tank"):
+        raise ConfigError("mode must be dps, balanced or tank")
+    for where, body in [("config", cfg), *((f"slots.{n}", b) for n, b in slots.items())]:
+        _validate(where, body, catalog)
+    return cfg
+
+
+def _validate(where: str, body: dict[str, Any], catalog: trade_api.TradeCatalog) -> None:
+    def check(key: str, group: str, field: str) -> None:
+        options = catalog.filters.get(group, {}).get(field) or []
+        if body.get(key) is not None and body[key] not in options:
+            raise ConfigError(f"{where}.{key}: '{body[key]}' is not offered by the trade site. Options: {', '.join(str(o) for o in options if o)}")
+
+    check("listing", "status_filters", "status")
+    check("listedWithin", "trade_filters", "indexed")
+    check("rarity", "type_filters", "rarity")
+    check("category", "type_filters", "category")
+    if body.get("corrupted") not in (None, True, False):
+        raise ConfigError(f"{where}.corrupted must be true, false or null")
+    for field, limits in (body.get("equipment") or {}).items():
+        if field not in catalog.filters.get("equipment_filters", {}):
+            raise ConfigError(f"{where}.equipment: unknown filter '{field}'. Known: {', '.join(catalog.filters.get('equipment_filters', {}))}")
+        if not isinstance(limits, dict) or not limits or set(limits) - {"min", "max"}:
+            raise ConfigError(f"{where}.equipment.{field} needs a min and/or max")
+    for key in ("require", "exclude"):
+        for i, entry in enumerate(body.get(key) or []):
+            _stat_entry(entry, catalog, f"{where}.{key}[{i}]")
+    any_of = body.get("anyOf")
+    if any_of:
+        if set(any_of) - {"min", "stats"} or not any_of.get("stats"):
+            raise ConfigError(f"{where}.anyOf needs \"stats\" and optionally \"min\"")
+        for i, entry in enumerate(any_of["stats"]):
+            _stat_entry(entry, catalog, f"{where}.anyOf.stats[{i}]")
+    for name, weight in (body.get("weights") or {}).items():
+        _stat_entry(name, catalog, f"{where}.weights")
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise ConfigError(f"{where}.weights.{name} must be a number")
+    for kind in body.get("searches") or []:
+        if kind not in SEARCH_KINDS:
+            raise ConfigError(f"{where}.searches: '{kind}' is not one of {', '.join(SEARCH_KINDS)}")
+
+
+def slot_settings(cfg: dict[str, Any], slot: str) -> dict[str, Any]:
+    """Settings for one slot: 'Ring 1' overrides 'Ring', which overrides the top level. Lists of requirements add up."""
+    out = {k: copy.deepcopy(v) for k, v in cfg.items() if k not in GLOBAL_ONLY}
+    out["enabled"] = True
+    group = "Weapon" if slot.startswith("Weapon") else re.sub(r" \d+$", "", slot)
+    for name in dict.fromkeys((group, slot)):
+        for key, value in (cfg["slots"].get(name) or {}).items():
+            if key in ("require", "exclude"):
+                out[key] = [*out[key], *value]
+            elif key in ("weights", "equipment"):
+                out[key] = {**out[key], **value}
+            else:
+                out[key] = value
+    return out
+
+
+# --- Query building --------------------------------------------------------------------------------------------------
+
+def complexity(query: dict[str, Any]) -> int:
+    """Estimate of the site's complexity score, fitted to live answers; slightly high on purpose for count groups."""
+    total = 10
+    for group, body in (query.get("filters") or {}).items():
+        for name in body.get("filters") or {}:
+            total += 15 if name == "category" else 5
+    total += 15 if query.get("type") else 0
+    for g in query.get("stats") or []:
+        n = len(g.get("filters") or [])
+        total += {"weight": 45, "count": 15}.get(g["type"], 10) + 5 * n
+    return total
+
+
+def _base_query(s: dict[str, Any], category: str, max_ex: float, min_ex: float | None, level: int) -> dict[str, Any]:
+    types: dict[str, Any] = {"category": {"option": s.get("category") or category}}
+    if s.get("rarity"):
+        types["rarity"] = {"option": s["rarity"]}
+    if s.get("minItemLevel"):
+        types["ilvl"] = {"min": int(s["minItemLevel"])}
+    price: dict[str, Any] = {"max": max(1, round(max_ex))}
+    if min_ex:
+        price["min"] = round(min_ex)
+    trade: dict[str, Any] = {"price": price}
+    if s.get("listedWithin"):
+        trade["indexed"] = {"option": s["listedWithin"]}
+    filters: dict[str, Any] = {"type_filters": {"filters": types}, "trade_filters": {"filters": trade}}
+    # No item asks for more than level 84, so the filter would only waste complexity on high level characters
+    required = int(s.get("maxRequiredLevel") or level)
+    if required < 84:
+        filters["req_filters"] = {"filters": {"lvl": {"max": required}}}
+    if s.get("corrupted") is not None:
+        filters["misc_filters"] = {"filters": {"corrupted": {"option": "true" if s["corrupted"] else "false"}}}
+    if s.get("equipment"):
+        filters["equipment_filters"] = {"filters": copy.deepcopy(s["equipment"])}
+    query: dict[str, Any] = {"status": {"option": s["listing"]}, "filters": filters, "stats": []}
+    if s.get("baseType"):
+        query["type"] = s["baseType"]
+        types.pop("category")
+    return query
+
+
+def merged_weights(trade_query: dict[str, Any], s: dict[str, Any], catalog: trade_api.TradeCatalog, dead: set[str]) -> list[dict[str, Any]]:
+    """The build's stat weights, strongest first, with the config's own weights applied and duplicates removed."""
+    own = {_stat_entry(n, catalog, "weights")["id"]: float(w) for n, w in (s.get("weights") or {}).items()}
+    rows = [{"id": i, "label": catalog.text[i], "weight": w, "gain": float("inf")} for i, w in own.items() if w > 0]
+    seen = {trade_api.stat_key(r["label"]) for r in rows}
+    weights = sorted(trade_query.get("topWeights") or [], key=lambda w: (-float(w.get("typicalGainPct") or 0), not w["id"].startswith("explicit.")))
+    for w in weights:
+        key = trade_api.stat_key(w["label"])
+        if w["id"] in own or w["id"] in dead or key in seen or w["id"] not in catalog.text:
+            continue
+        seen.add(key)
+        rows.append({"id": w["id"], "label": catalog.text[w["id"]], "weight": float(w["weight"]), "gain": float(w.get("typicalGainPct") or 0)})
+    return rows
+
+
+KEEP_STATS = {k: f"pseudo.pseudo_total_{k}_resistance" for k in ("fire", "cold", "lightning")} | {
+    k: f"pseudo.pseudo_total_{k}" for k in ("strength", "dexterity", "intelligence")
+}
+
+
+def keep_filters(contribution: dict[str, Any], catalog: trade_api.TradeCatalog) -> list[dict[str, Any]]:
+    """What the new item must bring so that resistances stay capped and gear stays wearable."""
+    lost = contribution.get("mustReplace") or {}
+    rows = sorted(lost.items(), key=lambda kv: -kv[1]) if isinstance(lost, dict) else []
+    return [{"id": KEEP_STATS[k], "value": {"min": v}} for k, v in rows if KEEP_STATS.get(k) in catalog.text]
+
+
+def movement_filter(contribution: dict[str, Any], catalog: trade_api.TradeCatalog) -> list[dict[str, Any]]:
+    """Boots keep their movement speed: neither damage nor EHP would show the loss."""
+    for line in contribution.get("modLines") or []:
+        m = re.fullmatch(r"(\d+)% increased Movement Speed", line.strip())
+        if m:
+            return [{"id": catalog.resolve("movement speed"), "value": {"min": int(m.group(1))}}]
+    return []
+
+
+def build_search(
+    kind: str, s: dict[str, Any], trade_query: dict[str, Any], contribution: dict[str, Any], catalog: trade_api.TradeCatalog,
+    max_ex: float, min_ex: float | None, level: int, limit: int, dead: set[str], max_weights: int = 35,
+) -> dict[str, Any] | None:
+    """One query that fits the site's complexity limit. User requirements are never dropped; automatic parts are."""
+    query = _base_query(s, trade_query["category"], max_ex, min_ex, level)
+    must = [_stat_entry(e, catalog, "require") for e in s.get("require") or []]
+    asked = {f["id"] for f in must}
+    if trade_query["slotName"] == "Boots":
+        must += [f for f in movement_filter(contribution, catalog) if f["id"] not in asked]
+    auto = [f for f in keep_filters(contribution, catalog) if f["id"] not in asked] if kind == "keep" and s.get("keepRequirements") else []
+    if kind == "keep" and not auto:
+        return None
+    excluded = [_stat_entry(e, catalog, "exclude") for e in s.get("exclude") or []]
+    any_of = s.get("anyOf") or {}
+    fixed: list[dict[str, Any]] = []
+    if excluded:
+        fixed.append({"type": "not", "filters": excluded})
+    if any_of:
+        fixed.append({"type": "count", "value": {"min": int(any_of.get("min") or 1)}, "filters": [_stat_entry(e, catalog, "anyOf") for e in any_of["stats"]]})
+    weights = [] if kind == "custom" else merged_weights(trade_query, s, catalog, dead)[:max_weights]
+    if kind == "best" and not weights:
+        return None
+
+    # A weighted ranking is expensive (45 points before its first stat). When little room is left next to the
+    # requirements, ask for any of the strongest stats instead and sort by the strongest one.
+    ranked = "weight"
+
+    def assemble() -> int:
+        groups: list[dict[str, Any]] = []
+        if weights and ranked == "weight":
+            groups.append({"type": "weight", "value": {"min": 1}, "filters": [{"id": w["id"], "value": {"weight": round(w["weight"], 3)}} for w in weights]})
+        if must or auto:
+            groups.append({"type": "and", "filters": must + auto})
+        if weights and ranked == "any":
+            groups.append({"type": "count", "value": {"min": 1}, "filters": [{"id": w["id"]} for w in weights]})
+        query["stats"] = groups + fixed
+        return complexity(query)
+
+    all_weights = weights
+    while assemble() > limit and len(weights) > 3:
+        weights = weights[:-1]
+    if weights and assemble() > limit:
+        ranked, weights = "any", all_weights[:8]
+        while assemble() > limit and len(weights) > 1:
+            weights = weights[:-1]
+    while (cost := assemble()) > limit:
+        if len(auto) > 1:
+            auto = auto[:-1]
+        else:
+            raise ConfigError(
+                f"{trade_query['slotName']}: the search is too complex for the trade site (about {cost} of {limit} points). "
+                "Remove a requirement, or set POESESSID to use your login's higher limit."
+            )
+    if not weights:
+        sort = {"price": "asc"}
+    elif ranked == "weight":
+        sort = {"statgroup.0": "desc"}
+    else:
+        sort = {f"stat.{weights[0]['id']}": "desc"}
+    return {"kind": kind, "query": query, "sort": sort, "weights": weights, "describe": describe_query(query, catalog, sort)}
+
+
+def describe_query(query: dict[str, Any], catalog: trade_api.TradeCatalog, sort: dict[str, str]) -> str:
+    """The query in words, read back from what is actually sent."""
+    def rng(value: dict[str, Any]) -> str:
+        lo, hi = value.get("min"), value.get("max")
+        if lo is not None and lo == hi:
+            return f" = {lo:g}"
+        return (f" >= {lo:g}" if lo is not None else "") + (f" <= {hi:g}" if hi is not None else "")
+
+    parts = [query["status"]["option"]]
+    if query.get("type"):
+        parts.append(query["type"])
+    for body in (query.get("filters") or {}).values():
+        for name, value in body["filters"].items():
+            parts.append(str(value["option"]) if "option" in value and name in ("category", "rarity") else name + (f": {value['option']}" if "option" in value else rng(value)))
+    for g in query["stats"]:
+        names = [catalog.text[f["id"]] + rng({k: v for k, v in (f.get("value") or {}).items() if k != "weight"}) for f in g["filters"]]
+        label = {"and": "must have", "not": "must not have", "count": f"at least {(g.get('value') or {}).get('min')} of", "weight": "ranked by"}[g["type"]]
+        parts.append(f"{label} [{'; '.join(names)}]")
+    key = next(iter(sort))
+    if key.startswith("stat."):
+        parts.append(f"highest '{catalog.text[key[5:]]}' first")
+    else:
+        parts.append("best match first" if key == "statgroup.0" else "cheapest first")
+    return " | ".join(parts)
+
+
+# --- Running the searches --------------------------------------------------------------------------------------------
+
+def _load_dead_stats() -> dict[str, list[str]]:
+    try:
+        if time.time() - DEAD_STATS_PATH.stat().st_mtime < trade_api.CATALOG_TTL_S:
+            return json.loads(DEAD_STATS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def item_stat_ids(entry: dict[str, Any]) -> set[str]:
+    item = entry.get("item") or {}
+    out = set()
+    for key, value in item.items():
+        if key.endswith("Mods") and isinstance(value, list):
+            out |= {str(m.get("hash") or "").removeprefix("stat.") for m in value if isinstance(m, dict)}
+    return out
+
+
+def to_candidate(entry: dict[str, Any], slot: str, search: dict[str, Any], rank: int, rates_ex: dict[str, float]) -> dict[str, Any]:
+    item, listing = entry.get("item") or {}, entry.get("listing") or {}
+    price = listing.get("price") or {}
+    raw, preview = trade_api.trade_item_to_pob_raw(entry)
+    base = trade_api.clean_ggg_text(item.get("baseType") or item.get("typeLine") or "")
+    name = (item.get("name") or "").strip()
+    return {
+        "id": entry.get("id"),
+        "slotName": slot,
+        "displayName": f"{name}, {base}" if name else base,
+        "baseType": base,
+        "ilvl": item.get("ilvl"),
+        "corrupted": bool(item.get("corrupted")),
+        "priceAmount": price.get("amount"),
+        "priceCurrency": price.get("currency"),
+        "priceEx": trade_api.price_to_ex(price.get("amount"), price.get("currency"), rates_ex),
+        "listedAt": listing.get("indexed"),
+        "searchUrl": search["url"],
+        "searchKind": search["kind"],
+        "searchRank": rank,
+        "modsPreview": preview,
+        "rawText": raw,
+        "entry": entry,
+    }
+
+
+def run_searches(
+    analysis: dict[str, Any], cfg: dict[str, Any], client: trade_api.TradeClient, catalog: trade_api.TradeCatalog,
+    rates: dict[str, Any], dry_run: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Returns (candidates, searches). Every candidate carries the link of the search that found it."""
+    rates_ex = rates["ratesEx"]
+    level = int((analysis.get("character") or {}).get("level") or 100)
+    contributions = {c["slotName"]: c for c in analysis.get("slotContributions") or []}
+    dead_by_key = _load_dead_stats()
+    candidates: list[dict[str, Any]] = []
+    searches: list[dict[str, Any]] = []
+    stopped: str | None = None
+
+    for tq in analysis.get("tradeQueries") or []:
+        slot = tq["slotName"]
+        s = slot_settings(cfg, slot)
+        if not s["enabled"]:
+            continue
+        if not tq.get("category") or (tq.get("error") and "custom" not in s["searches"]):
+            searches.append({"slotName": slot, "kind": "-", "error": tq.get("error") or "slot type not supported"})
+            continue
+        max_ex = trade_api.parse_budget(s["budget"], rates_ex)
+        min_ex = trade_api.parse_budget(s["minPrice"], rates_ex) if s.get("minPrice") else None
+        contribution = contributions.get(slot) or {}
+        # Which stats are missing from the market depends on the price and on what the build ranks first
+        dead_key = f"{tq['category']}|{round(max_ex)}|{','.join(w['id'] for w in (tq.get('topWeights') or [])[:4])}"
+        dead = set(dead_by_key.get(dead_key) or [])
+        found: dict[str, dict[str, Any]] = {}
+
+        for kind in s["searches"]:
+            max_weights, limit, rounds = 35, client.max_complexity, 0
+            while True:
+                plan = build_search(kind, s, tq, contribution, catalog, max_ex, min_ex, level, limit, dead, max_weights)
+                if not plan:
+                    break
+                record = {"slotName": slot, "budgetEx": round(max_ex), **{k: plan[k] for k in ("kind", "query", "sort", "describe")}}
+                if dry_run or stopped:
+                    record.update(url=trade_api.search_url(client.realm, client.league, trade_api.encode_query_id(plan["query"])), error=stopped)
+                    searches.append(record)
+                    break
+                try:
+                    res = client.search(plan["query"], plan["sort"])
+                    entries = client.fetch(res["result"][: int(s["results"])], res["id"])
+                except trade_api.QueryTooComplex as exc:
+                    # The estimate was too low: ask for less rather than pretend that nothing was found
+                    limit -= 10
+                    if limit >= 60:
+                        continue
+                    searches.append({**record, "error": str(exc)})
+                    break
+                except trade_api.RateBudgetExceeded as exc:
+                    stopped = str(exc)
+                    continue
+                except trade_api.TradeError as exc:
+                    searches.append({**record, "error": str(exc)})
+                    break
+
+                # A stat that none of the best matches carries is not on the market at this price: use its place better
+                present = set().union(*(item_stat_ids(e) for e in entries)) if entries else set()
+                automatic = [w["id"] for w in plan["weights"] if w["gain"] != float("inf")]
+                if "statgroup.0" not in plan["sort"]:
+                    automatic = automatic[:1]  # only the stat the results are sorted by has to show up
+                missing = [i for i in automatic if i not in present]
+                if len(entries) >= 10 and missing and rounds < (2 if kind == "best" else 1):
+                    dead |= set(missing)
+                    dead_by_key[dead_key] = sorted(dead)
+                    rounds += 1
+                    continue
+                record.update(url=res["url"], total=res["total"], inexact=res["inexact"], linkMatchesQuery=res["linkMatchesQuery"], read=len(entries))
+                searches.append(record)
+                for rank, entry in enumerate(entries, 1):
+                    if entry.get("id") and entry["id"] not in found:
+                        found[entry["id"]] = to_candidate(entry, slot, {"url": res["url"], "kind": kind}, rank, rates_ex)
+                break
+        candidates.extend(found.values())
+        if not dry_run:
+            print(f"      {slot}: {len(found)} items", flush=True)
+
+    if dead_by_key and not dry_run:
+        DEAD_STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DEAD_STATS_PATH.write_text(json.dumps(dead_by_key), encoding="utf-8")
+    return candidates, searches

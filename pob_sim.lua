@@ -289,6 +289,43 @@ if cmd == "summary" then
 	result.profMeta = profMeta
 	result.state = state
 
+elseif cmd == "profile" then
+	-- What a build is made of, in names only, so that many builds can be compared with each other
+	local xml = core.readFile(job.xmlPath)
+	result.initMeta = core.initBuild(xml, job.options)
+	result.profMeta = core.applyProfile(job.options)
+	local state = core.evaluateBuildState(job.options)
+	local snap = snapshotBuildConfig()
+	result.character, result.primaryMetric = state.character, state.primaryMetric
+	result.ws1, result.ws2 = state.ws1, state.ws2
+	result.skills, result.items, result.notables = {}, {}, {}
+	for _, sk in ipairs(snap.skills) do
+		if sk.enabled and not sk.isDefault then
+			local sups = {}
+			for _, sup in ipairs(sk.supports) do
+				if sup.enabled then table.insert(sups, sup.name) end
+			end
+			table.insert(result.skills, { name = sk.skillName, set1 = sk.set1, set2 = sk.set2, supports = sups })
+		end
+	end
+	for _, entry in ipairs(core.collectEquippedSlots()) do
+		local item = entry.item
+		local _, _, anoint = extractCatalystAndAnoint(item)
+		table.insert(result.items, {
+			slotName = entry.isJewel and "Jewel" or entry.slotName,
+			name = item.name or item.baseName, baseName = item.baseName, rarity = item.rarity, itemType = item.type,
+			anoint = anoint, raw = item.rarity == "UNIQUE" and item.raw or nil,
+		})
+	end
+	for id, node in pairs(build.spec.allocNodes or {}) do
+		if (node.type == "Notable" or node.type == "Keystone") and not node.isQuestReward then
+			table.insert(result.notables, {
+				id = id, name = node.dn, kind = node.ascendancyName and "Ascendancy" or node.type, allocMode = node.allocMode or 0,
+			})
+		end
+	end
+	table.sort(result.notables, function(x, y) return x.name < y.name end)
+
 elseif cmd == "diff" then
 	local oldXml = core.readFile(job.oldXmlPath)
 	local newXml = core.readFile(job.newXmlPath)
@@ -561,6 +598,7 @@ elseif cmd == "whatif" then
 		summ.name = sc.name or "Scenario"
 		summ.applied = mutLog.applied
 		summ.warnings = mutLog.warnings
+		summ.errors = mutLog.errors
 		table.insert(scenarioResults, summ)
 	end
 
@@ -585,6 +623,13 @@ elseif cmd == "supports" then
 				break
 			end
 		end
+	end
+	if targetSkillName and not tIdx then
+		local names = {}
+		for _, group in ipairs(build.skillsTab.socketGroupList or {}) do
+			if group.enabled ~= false then table.insert(names, core.getGroupSkillName(group)) end
+		end
+		error("USER_ERROR: No enabled skill named '" .. tostring(job.skillName) .. "'. Skills: " .. table.concat(names, ", "), 0)
 	end
 	tIdx = tIdx or baseState.bestSkillGroupIndex or 1
 	local tGroup = build.skillsTab.socketGroupList[tIdx]

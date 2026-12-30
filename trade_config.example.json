@@ -1,0 +1,33 @@
+{
+  "_help": "Copy this file, edit it and pass it with --config. Keys starting with _ are ignored. Find stat names with: python3 pob_trade.py x --find-stat \"chaos resistance\"",
+  "league": "Conquerors of Wraeclast",
+  "mode": "balanced",
+  "_mode": "dps | balanced | tank",
+  "listing": "securable",
+  "_listing": "securable = instant buyout, online = seller is online, available = both, any",
+  "budget": "2 div",
+  "listedWithin": null,
+  "_listedWithin": "1hour 3hours 12hours 1day 3days 1week 2weeks 1month 2months, or null",
+  "corrupted": null,
+  "searches": ["best", "keep"],
+  "_searches": "best = highest value for the build; keep = also replaces the resistances and attributes the current item provides; custom = only your own requirements, cheapest first",
+  "results": 20,
+  "verifyTop": 10,
+  "slots": {
+    "Ring": {
+      "budget": "3 div",
+      "require": [
+        { "stat": "total fire resistance", "min": 25 }
+      ],
+      "exclude": []
+    },
+    "Boots": {
+      "require": [{ "stat": "movement speed", "min": 30 }]
+    },
+    "Gloves": {
+      "anyOf": { "min": 1, "stats": ["projectile levels", "ignite magnitude"] },
+      "weights": { "ignite magnitude": 3.0 }
+    },
+    "Belt": { "enabled": false }
+  }
+}

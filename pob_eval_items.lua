@@ -97,8 +97,9 @@ for _, entry in ipairs(candidates) do
 			},
 		})
 		local newItem = slot.selItemId > 0 and build.itemsTab.items[slot.selItemId] or nil
-		if #mutLog.warnings > 0 or not newItem or not newItem.base then
-			evalRow.parseError = table.concat(mutLog.warnings, "; ")
+		evalRow.warnings = mutLog.warnings
+		if #mutLog.errors > 0 or not newItem or not newItem.base then
+			evalRow.parseError = table.concat(mutLog.errors, "; ")
 			if evalRow.parseError == "" then evalRow.parseError = "Item parse failed" end
 		else
 			local isWeaponSlot = slotName:match("^Weapon") ~= nil

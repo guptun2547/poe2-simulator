@@ -4,127 +4,24 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
-import os
 import re
-import subprocess
 import sys
 import tempfile
-import urllib.request
-import zlib
 from pathlib import Path
 from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parent
-POB_SRC_DIR = ROOT_DIR / "vendor" / "PathOfBuilding-PoE2" / "src"
-SHIMS_DIR = ROOT_DIR / "shims"
-SIM_LUA = ROOT_DIR / "pob_sim.lua"
-LUAJIT_BIN = "/opt/homebrew/bin/luajit"
-
-
-def decode_pob_code(code: str) -> str:
-    cleaned = code.strip().replace("-", "+").replace("_", "/")
-    cleaned += "=" * ((4 - len(cleaned) % 4) % 4)
-    raw_bytes = base64.b64decode(cleaned)
-    return zlib.decompress(raw_bytes).decode("utf-8")
-
-
-def extract_remote_pob_url(source: str) -> str | None:
-    s = source.strip()
-    m_pobb = re.search(r"https?://(?:www\.)?pobb\.in/([A-Za-z0-9_-]+)", s)
-    if m_pobb:
-        return f"https://pobb.in/{m_pobb.group(1)}/raw"
-    m_ninja = re.search(r"https?://(?:www\.)?poe\.ninja/poe2/pob/(?:raw/)?([A-Za-z0-9_-]+)", s)
-    if m_ninja:
-        return f"https://poe.ninja/poe2/pob/raw/{m_ninja.group(1)}"
-    return None
-
-
-def load_build_xml(source: str, xml_out_path: Path) -> str:
-    s = source.strip()
-    remote_url = extract_remote_pob_url(s)
-    if remote_url:
-        req = urllib.request.Request(remote_url, headers={"User-Agent": "PoB2-Sim/2.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = resp.read().decode("utf-8").strip()
-        xml_str = payload if payload.startswith("<") else decode_pob_code(payload)
-    elif len(s) < 1024 and Path(s).is_file():
-        text = Path(s).read_text(encoding="utf-8").strip()
-        xml_str = text if text.startswith("<") else decode_pob_code(text)
-    elif s.startswith("<"):
-        xml_str = s
-    else:
-        xml_str = decode_pob_code(s)
-
-    xml_out_path.parent.mkdir(parents=True, exist_ok=True)
-    xml_out_path.write_text(xml_str, encoding="utf-8")
-    return xml_str
+from pob_common import BuildImportError, describe_import, fmt_num, fmt_pct, load_build_xml, run_engine
 
 
 def run_pob_sim(job: dict[str, Any]) -> dict[str, Any]:
-    if not POB_SRC_DIR.is_dir():
-        raise RuntimeError(f"PoB2 source not found at {POB_SRC_DIR}")
-    if not Path(LUAJIT_BIN).exists():
-        raise RuntimeError(f"luajit not found at {LUAJIT_BIN}")
-
-    lua_path = ";".join(
-        [
-            str(SHIMS_DIR / "?.lua"),
-            "../runtime/lua/?.lua",
-            "../runtime/lua/?/init.lua",
-            "./?.lua",
-        ]
-    )
-    env = os.environ.copy()
-    env["LUA_PATH"] = lua_path
-
     with tempfile.TemporaryDirectory(prefix="pob2sim_") as tmp:
-        tmp_dir = Path(tmp)
-        job_path = tmp_dir / "job.json"
-        out_path = tmp_dir / "out.json"
+        job_path, out_path = Path(tmp) / "job.json", Path(tmp) / "out.json"
         job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
-
-        cmd = [LUAJIT_BIN, str(SIM_LUA), str(job_path), str(out_path)]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(POB_SRC_DIR),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"pob_sim.lua failed (exit {proc.returncode}):\n"
-                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-            )
+        run_engine("pob_sim.lua", job_path, out_path)
         if not out_path.is_file():
-            raise RuntimeError(f"pob_sim.lua did not write {out_path}")
+            raise RuntimeError("pob_sim.lua did not write its output")
         return json.loads(out_path.read_text(encoding="utf-8"))
-
-
-def fmt_num(val: Any, decimals: int = 1) -> str:
-    if val is None:
-        return "-"
-    try:
-        num = float(val)
-        if abs(num) >= 1000 and decimals <= 1:
-            return f"{num:,.0f}"
-        return f"{num:,.{decimals}f}"
-    except Exception:
-        return str(val)
-
-
-def fmt_pct(val: Any) -> str:
-    if val is None:
-        return "-"
-    try:
-        num = float(val)
-        sign = "+" if num > 0 else ""
-        return f"{sign}{num:.2f}%"
-    except Exception:
-        return str(val)
 
 
 def parse_kv_pairs(text: str) -> dict[str, Any]:
@@ -412,14 +309,24 @@ def print_whatif(data: dict[str, Any]) -> None:
     print("| Scenario | Metric Value | ΔMetric% | WS2 EHP Δ% | Life Δ | Key Skills (AoE/CD/Dur) | Status |")
     print("|---|---:|---:|---:|---:|---|---|")
     for sc in data.get("scenarios") or []:
+        if sc.get("errors"):
+            # Part of the scenario was not applied, so its numbers would describe a different change
+            print(f"| {sc.get('name')} | - | - | - | - | - | **ERROR: not simulated** |")
+            continue
         pm = sc.get("primaryMetric") or {}
         hz = [h.get("code") for h in (sc.get("hazards") or [])]
         stat_str = "SAFE" if sc.get("dropInSafe") else (", ".join((sc.get("breaks") or []) + hz) or "WARN")
+        if sc.get("warnings"):
+            stat_str = "CHECK WARNING" if stat_str == "SAFE" else f"{stat_str}, CHECK WARNING"
         print(
             f"| {sc.get('name')} | {fmt_num(pm.get('value'))} | {fmt_pct(sc.get('dPrimaryMetric'))} | "
             f"{fmt_pct(sc.get('dWs2EHP'))} | {fmt_num(sc.get('dLife'), 0)} | "
             f"{format_skill_brief(sc.get('keySkills'))} | {stat_str} |"
         )
+    for sc in data.get("scenarios") or []:
+        for kind in ("errors", "warnings"):
+            for msg in sc.get(kind) or []:
+                print(f"\n- **{kind[:-1].upper()}** ({sc.get('name')}): {msg}")
 
 
 def print_supports(data: dict[str, Any]) -> None:
@@ -603,9 +510,15 @@ def main() -> int:
 
         out = run_pob_sim(job)
 
+    # A scenario that could not be applied as written must fail for scripts too
+    failed = args.command == "whatif" and any(sc.get("errors") for sc in out.get("scenarios") or [])
+    for key in ("initMeta", "oldInitMeta", "newInitMeta"):
+        for note in describe_import(out.get(key) or {}):
+            print(note, file=sys.stderr)
+
     if args.json:
         print(json.dumps(out, indent=2, ensure_ascii=False))
-        return 0
+        return 1 if failed else 0
 
     if args.command == "summary":
         print_summary(out)
@@ -617,8 +530,15 @@ def main() -> int:
         print_supports(out)
     elif args.command == "tree":
         print_tree(out)
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (BuildImportError, ValueError, OSError, RuntimeError) as exc:
+        # Engine errors carry a Lua traceback; the message itself is what the user needs
+        text = str(exc)
+        found = re.search(r"USER_ERROR: (.+)", text)
+        print(f"ERROR: {found.group(1) if found else text}", file=sys.stderr)
+        sys.exit(2)
