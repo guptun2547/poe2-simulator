@@ -301,17 +301,22 @@ def format_skill_brief(key_skills: dict[str, Any] | None) -> str:
     return " | ".join(parts)
 
 
+def fmt_regen(summary: dict[str, Any]) -> str:
+    # Net life per second with each weapon set out: degen such as Berserk's is already subtracted
+    return "/".join("-" if v is None else f"{v:+.1f}" for v in (summary.get("ws1Regen"), summary.get("ws2Regen")))
+
+
 def print_whatif(data: dict[str, Any]) -> None:
     base = data.get("baseline") or {}
     bpm = base.get("primaryMetric") or {}
-    print(f"## What-If Simulation Baseline ({bpm.get('name')} = `{fmt_num(bpm.get('value'))}` | WS2 EHP `{fmt_num(base.get('ws2EHP'), 0)}` | Life `{fmt_num(base.get('ws2Life'), 0)}`)")
+    print(f"## What-If Simulation Baseline ({bpm.get('name')} = `{fmt_num(bpm.get('value'))}` | WS2 EHP `{fmt_num(base.get('ws2EHP'), 0)}` | Life `{fmt_num(base.get('ws2Life'), 0)}` | Regen WS1/WS2 `{fmt_regen(base)}` | ChaosRes `{base.get('chaosRes')}%`)")
     print("")
-    print("| Scenario | Metric Value | ΔMetric% | WS2 EHP Δ% | Life Δ | Key Skills (AoE/CD/Dur) | Status |")
-    print("|---|---:|---:|---:|---:|---|---|")
+    print("| Scenario | Metric Value | ΔMetric% | WS2 EHP Δ% | Life Δ | Regen/s WS1/WS2 | ChaosRes | Key Skills (AoE/CD/Dur) | Status |")
+    print("|---|---:|---:|---:|---:|---:|---:|---|---|")
     for sc in data.get("scenarios") or []:
         if sc.get("errors"):
             # Part of the scenario was not applied, so its numbers would describe a different change
-            print(f"| {sc.get('name')} | - | - | - | - | - | **ERROR: not simulated** |")
+            print(f"| {sc.get('name')} | - | - | - | - | - | - | - | **ERROR: not simulated** |")
             continue
         pm = sc.get("primaryMetric") or {}
         hz = [h.get("code") for h in (sc.get("hazards") or [])]
@@ -321,6 +326,7 @@ def print_whatif(data: dict[str, Any]) -> None:
         print(
             f"| {sc.get('name')} | {fmt_num(pm.get('value'))} | {fmt_pct(sc.get('dPrimaryMetric'))} | "
             f"{fmt_pct(sc.get('dWs2EHP'))} | {fmt_num(sc.get('dLife'), 0)} | "
+            f"{fmt_regen(sc)} | {sc.get('chaosRes')}% | "
             f"{format_skill_brief(sc.get('keySkills'))} | {stat_str} |"
         )
     for sc in data.get("scenarios") or []:

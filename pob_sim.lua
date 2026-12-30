@@ -195,6 +195,7 @@ local function summarizeDelta(state, baseState)
 		dWs2EHP = core.roundNum(core.pctDelta(ws2.TotalEHP, bws2.TotalEHP), 2),
 		ws2PhysMaxHit = ws2.PhysicalMaximumHitTaken,
 		ws2ChaosMaxHit = ws2.ChaosMaximumHitTaken,
+		ws1Regen = ws1.LifeRegenRecovery,
 		ws2Regen = ws2.LifeRegenRecovery,
 		ws1SpiritFree = ws1.SpiritUnreserved,
 		ws2SpiritFree = ws2.SpiritUnreserved,
