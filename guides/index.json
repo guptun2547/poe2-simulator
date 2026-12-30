@@ -4,5 +4,17 @@
     "label": "Redviles",
     "source": "https://poe.ninja/poe2/pob/2fb89",
     "sha": "1333bd349438bfc53e7852ea71e7ede29dbb11de14f15261291b74436b99b99a"
+  },
+  {
+    "id": "g2",
+    "label": "Gemling Legionnaire Oil Grenade + Incendiary Shot",
+    "source": "file or code",
+    "sha": "bfdd16619a88bc402b1f449c47179979ffce54337001de705eb0857fbbec103a"
+  },
+  {
+    "id": "g3",
+    "label": "Gemling Legionnaire Oil Grenade + Incendiary Shot",
+    "source": "file or code",
+    "sha": "58f09d43acbaca66fd4801995938fe8b6c5e4ad5d38807327321fc859e3171eb"
   }
 ]
