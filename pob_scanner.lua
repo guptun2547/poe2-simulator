@@ -820,8 +820,17 @@ safeRun("generateTradeQueries", function()
 	local tradeGroupIdx = tonumber(options.mainSocketGroup)
 	local fastEv = core.createFastMetricEvaluator(baseState, tradeGroupIdx and { groupIndex = tradeGroupIdx, metric = "CombinedDPS" } or nil)
 	local fastOpts = { nodeAlloc = true, requirementsItems = false, requirementsGems = true, skipEHP = false }
+	-- What each tested mod does to damage and to EHP on their own; the generator only keeps the weighted sum
+	local effects, basePair = {}, nil
+	local function modKey(text) return (tostring(text):lower():gsub("[%d%.#%+%-%(%)]", ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")) end
 	local function calcFunc(override)
 		local val, minEHP = fastEv.eval(override, fastOpts)
+		local line = override.repItem and override.repItem.explicitModLines and override.repItem.explicitModLines[1]
+		if override.repItem and not line then
+			basePair = { val or 0, minEHP or 0 } -- the empty item every mod is measured on
+		elseif line and line.custom and basePair then
+			effects[modKey(line.line)] = { core.pctDelta(val or 0, basePair[1]), core.pctDelta(minEHP or 0, basePair[2]) }
+		end
 		return { CombinedDPS = val or 0, TotalEHP = minEHP or 0 }
 	end
 	local baseOut = calcFunc({})
@@ -843,6 +852,7 @@ safeRun("generateTradeQueries", function()
 		entry.category = tradeHelpers.getTradeCategory(slot.slotName, item)
 		qg.lastMaxPrice, qg.lastMaxPriceTypeIndex, qg.lastMaxLevel, qg.tradeTypeIndex = nil, nil, nil, 1
 		qg.modWeights = {}
+		effects = {}
 		local capturedErr
 		qg.requesterCallback = function(_, _, errMsg) capturedErr = errMsg end
 		qg:StartQuery(slot, {
@@ -851,13 +861,16 @@ safeRun("generateTradeQueries", function()
 		})
 		while qg.calcContext and qg.calcContext.co do qg:OnFrame() end
 		entry.error = capturedErr
-		for i = 1, math.min(25, #(qg.modWeights or {})) do
+		for i = 1, math.min(40, #(qg.modWeights or {})) do
 			local w = qg.modWeights[i]
+			local e = effects[modKey((modIdToText[w.tradeModId] or ""):gsub("%(Local%)", ""))] or {}
 			table.insert(entry.topWeights, {
 				id = w.tradeModId,
 				label = modIdToText[w.tradeModId] or w.tradeModId,
 				weight = core.roundNum(w.weight or 0, 3),
 				typicalGainPct = core.roundNum((w.meanStatDiff or 0) / 10, 2),
+				damagePct = e[1] and core.roundNum(e[1], 2),
+				ehpPct = e[2] and core.roundNum(e[2], 2),
 			})
 		end
 		if #entry.topWeights == 0 and not entry.error then entry.error = "No mod on this slot improves the build" end
@@ -1035,6 +1048,7 @@ safeRun("generateTradeQueries", function()
 		if searchable and isWanted(name) then
 			local query = runSlotQuery(entry.slot, entry.isJewel)
 			table.insert(result.tradeQueries, query)
+			if #(entry.item.sockets or {}) > 0 then query.runeCover = core.repairRunes(entry.item, build.characterLevel or 100) end
 			if query.category then table.insert(toCheck, { slot = entry.slot, query = query }) end
 		end
 	end

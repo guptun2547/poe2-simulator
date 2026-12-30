@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -31,26 +32,30 @@ DEFAULTS: dict[str, Any] = {
     "anyOf": None,  # {"min": 2, "stats": [...]}
     "exclude": [],  # stats the item must not have
     "weights": {},  # {"stat": weight} overrides or adds to the build's own weights; 0 removes a stat
-    "searches": ["best", "keep", "paired"],  # see SEARCH_KINDS
+    "searches": ["ladder", "craft", "paired"],  # see SEARCH_KINDS
     "keepRequirements": True,
-    "results": 20,  # listings read per search (steps of 10)
+    "results": 20,  # listings read per search (steps of 10); a ladder step reads up to twice as many, at most 50
     "maxLoss": 10,  # percent of damage or EHP an upgrade may cost; bigger trades are listed apart (ignored in dps mode)
     "avoidHazards": True,  # do not search for mods that would create a hazard such as a baby ignite
     "pairSupports": True,  # also test the best items together with support gem swaps
     "keepSupports": [],  # supports a swap must never remove
+    "craftIdeas": True,  # also show what one more modifier could do for items that have room for it
     "verifyTop": 10,  # recommended items whose own link is checked on the site
     "slots": {},
 }
-GLOBAL_ONLY = {"league", "realm", "mode", "verifyTop", "slots", "maxLoss", "pairSupports", "keepSupports"}
+GLOBAL_ONLY = {"league", "realm", "mode", "verifyTop", "slots", "maxLoss", "pairSupports", "keepSupports", "craftIdeas"}
 SLOT_KEYS = (set(DEFAULTS) - GLOBAL_ONLY) | {"enabled"}
 SLOT_NAMES = [
     "Weapon 1", "Weapon 2", "Weapon 1 Swap", "Weapon 2 Swap", "Helmet", "Body Armour", "Gloves", "Boots",
     "Amulet", "Ring 1", "Ring 2", "Ring 3", "Belt",
 ]
 SLOT_GROUPS = {"ring": "Ring", "weapon": "Weapon", "jewel": "Jewel"}
-# best = highest build value; keep = also replaces what the current item provides; paired = mods that are only good
-# together with a support swap (skipped when the build has none); custom = only the config's own requirements
-SEARCH_KINDS = ("best", "keep", "paired", "custom")
+# Ladder searches ask for items that fit the build and tighten the demands until the whole answer can be read:
+#   ladder = strong now; craft = good, uncorrupted and with an open modifier; paired = has a mod that needs a support swap
+# Ranked searches read the top of one list: best = highest build value; keep = also replaces what the current item gives
+# custom = only the config's own requirements, cheapest first
+SEARCH_KINDS = ("ladder", "craft", "paired", "best", "keep", "custom")
+LADDER_KINDS = ("ladder", "craft", "paired")
 DEAD_STATS_PATH = CACHE_DIR / "trade_dead_stats.json"
 
 
@@ -159,8 +164,9 @@ def load_config(path: Path | None, overrides: dict[str, Any], catalog: trade_api
     _number(cfg["maxLoss"], "maxLoss", 0, 100)
     if not isinstance(cfg["keepSupports"], list) or not all(isinstance(x, str) for x in cfg["keepSupports"]):
         raise ConfigError("keepSupports must be a list of support names")
-    if not isinstance(cfg["pairSupports"], bool):
-        raise ConfigError("pairSupports must be true or false")
+    for key in ("pairSupports", "craftIdeas"):
+        if not isinstance(cfg[key], bool):
+            raise ConfigError(f"{key} must be true or false")
     if cfg["mode"] not in ("dps", "balanced", "tank"):
         raise ConfigError("mode must be dps, balanced or tank")
     for where, body in [("config", cfg), *((f"slots.{n}", b) for n, b in slots.items())]:
@@ -337,22 +343,14 @@ def build_search(
     auto = [f for f in keep_filters(contribution, catalog) if f["id"] not in asked] if kind == "keep" and s.get("keepRequirements") else []
     if kind == "keep" and not auto:
         return None
-    if kind == "paired" and not (s.get("avoidHazards") and risky_stats(trade_query)):
-        return None
     excluded = [_stat_entry(e, catalog, "exclude") for e in s.get("exclude") or []]
     any_of = s.get("anyOf") or {}
     fixed: list[dict[str, Any]] = []
     if any_of:
         fixed.append({"type": "count", "value": {"min": int(any_of.get("min") or 1)}, "filters": [_stat_entry(e, catalog, "anyOf") for e in any_of["stats"]]})
-    weights = [] if kind == "custom" else merged_weights(trade_query, s, catalog, dead, avoid=bool(s.get("avoidHazards")) and kind != "paired")
-    if kind == "paired":
-        # The other searches cover the harmless mods; without the risky ones this would be the same query again
-        risky = risky_stats(trade_query)
-        weights.sort(key=lambda w: w["id"] not in risky)
-        if not any(w["id"] in risky for w in weights):
-            return None
+    weights = [] if kind == "custom" else merged_weights(trade_query, s, catalog, dead, avoid=bool(s.get("avoidHazards")))
     weights = weights[:max_weights]
-    if kind in ("best", "paired") and not weights:
+    if kind == "best" and not weights:
         return None
 
     # A weighted ranking is expensive (45 points before its first stat). When little room is left next to the
@@ -438,7 +436,7 @@ def describe_query(query: dict[str, Any], catalog: trade_api.TradeCatalog, sort:
 
 # --- Running the searches --------------------------------------------------------------------------------------------
 
-def _load_dead_stats() -> dict[str, list[str]]:
+def _load_dead_stats() -> dict[str, Any]:
     try:
         if time.time() - DEAD_STATS_PATH.stat().st_mtime < trade_api.CATALOG_TTL_S:
             return json.loads(DEAD_STATS_PATH.read_text(encoding="utf-8"))
@@ -485,7 +483,7 @@ def to_candidate(entry: dict[str, Any], slot: str, search: dict[str, Any], rank:
 def read_listings(client: trade_api.TradeClient, res: dict[str, Any], plan: dict[str, Any], s: dict[str, Any], risky: set[str]) -> tuple[list[dict[str, Any]], int]:
     """Read until enough usable listings are in. Returns them and how many were left out for an excluded stat."""
     wanted = int(s["results"]) * (2 if plan["coarse"] else 1)  # a rough order needs a deeper look
-    avoid = risky if s.get("avoidHazards") and plan["kind"] != "paired" else set()
+    avoid = risky if s.get("avoidHazards") else set()
     banned = set(plan["excludeLocally"])
     entries: list[dict[str, Any]] = []
     skipped = usable = 0
@@ -500,6 +498,208 @@ def read_listings(client: trade_api.TradeClient, res: dict[str, Any], plan: dict
             entries.append(e)
             usable += not ids & avoid
     return entries, skipped
+
+
+# --- The ladder ------------------------------------------------------------------------------------------------------
+
+EMPTY_AFFIX = "pseudo.pseudo_number_of_empty_affix_mods"
+PAGE = 50  # listings the site names per search
+
+
+def ladder_stats(tq: dict[str, Any], s: dict[str, Any], catalog: trade_api.TradeCatalog, axis: str, dead: set[str]) -> list[dict[str, Any]]:
+    """Mods that help on one axis (damagePct, ehpPct or typicalGainPct), best first, with their gain per point."""
+    own = {_stat_entry(n, catalog, "weights")["id"]: float(w) for n, w in (s.get("weights") or {}).items()}
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    known = {w["id"]: w for w in tq.get("topWeights") or []}
+    for sid, w in {**{i: {"id": i, "weight": 0} for i in own if i not in known}, **known}.items():
+        weight, combined = float(w.get("weight") or 0), float(w.get("typicalGainPct") or 0)
+        typical = combined * 10 / weight if weight and combined else 20.0  # the roll the gain was measured with
+        gain = float(w.get(axis, combined if axis != "ehpPct" else 0) or 0)
+        if sid in own:
+            gain = own[sid] / 10 * typical
+        # Options such as "Legacy of ..." exist on uniques only
+        if gain < 0.5 or sid in dead or sid not in catalog.text or ("|" in sid and s.get("rarity") == "nonunique") or (s.get("avoidHazards") and w.get("hazard") and sid not in own):
+            continue
+        rows.append({"id": sid, "gain": gain, "unit": gain / typical})
+    rows.sort(key=lambda r: (-r["gain"], not r["id"].startswith("explicit."), r["id"]))
+    out = []
+    for r in rows:
+        key = trade_api.stat_key(catalog.text[r["id"]])
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def ladder_query(
+    kind: str, s: dict[str, Any], tq: dict[str, Any], contribution: dict[str, Any], catalog: trade_api.TradeCatalog,
+    max_ex: float, min_ex: float | None, level: int, limit: int, stats: list[dict[str, Any]], count: int, gain: float, runes: bool = False,
+) -> dict[str, Any] | None:
+    """Items that keep the build intact and have `count` mods worth at least `gain` percent each."""
+    if kind == "craft":
+        s = {**s, "corrupted": False}  # nothing can be added to a corrupted item
+    query = _base_query(s, tq["category"], max_ex, min_ex, level)
+    must = [_stat_entry(e, catalog, "require") for e in s.get("require") or []]
+    if kind == "craft":
+        must.append({"id": EMPTY_AFFIX, "value": {"min": 1}})
+    if kind == "paired":
+        must.append({"id": next(w["id"] for w in tq["topWeights"] if w.get("hazard"))})
+    asked = {f["id"] for f in must}
+    if tq["slotName"] == "Boots":
+        must += [f for f in movement_filter(contribution, catalog) if f["id"] not in asked]
+    if s.get("keepRequirements"):
+        if runes:
+            # One rune in the new item can give a single missing resistance or attribute back
+            cover = tq.get("runeCover") or {}
+            lost = contribution.get("mustReplace") or {}
+            easy = [k for k, v in lost.items() if v <= (cover.get(k) or {}).get("value", 0)]
+            contribution = {**contribution, "mustReplace": {k: v for k, v in lost.items() if k != max(easy, key=lambda k: lost[k], default=None)}}
+        must += [f for f in keep_filters(contribution, catalog) if f["id"] not in asked]
+    any_of = s.get("anyOf") or {}
+    fixed = [{"type": "and", "filters": must}] if must else []
+    if any_of:
+        fixed.append({"type": "count", "value": {"min": int(any_of.get("min") or 1)}, "filters": [_stat_entry(e, catalog, "anyOf") for e in any_of["stats"]]})
+    stats = stats[:6]
+    while True:
+        chosen = [{"id": r["id"], **({"value": {"min": round(gain / r["unit"], 1)}} if gain else {})} for r in stats]
+        query["stats"] = [*fixed, {"type": "count", "value": {"min": count}, "filters": chosen}]
+        if complexity(query) <= limit or len(stats) <= count:
+            break
+        stats = stats[:-1]
+    if len(stats) < count or complexity(query) > limit:
+        return None
+    sort = {f"stat.{stats[0]['id']}": "desc"}
+    excluded = [_stat_entry(e, catalog, "exclude")["id"] for e in s.get("exclude") or []]
+    describe = describe_query(query, catalog, sort) + (f" | left out after reading: [{'; '.join(catalog.text[i] for i in excluded)}]" if excluded else "")
+    return {"kind": kind, "query": query, "sort": sort, "describe": describe, "coarse": False, "excludeLocally": excluded, "stats": stats}
+
+
+def climb(ask: Any, gains: list[float], count: int, room: int, start: float | None = None, probes: int = 4) -> tuple[float, dict[str, Any]] | None:
+    """Find the lowest demand whose whole answer fits in `room`. `ask(gain)` returns a search result with its total.
+
+    The number of matches falls roughly exponentially with the demand, so the next guess is made on a log scale. When no
+    answer fits, the smallest one that does not is returned: better a rough look than none."""
+    if len(gains) < count:
+        return None
+    lo, hi, t_lo, t_hi = 0.0, gains[count - 1] * 1.4, None, None
+    gain = start if start is not None else (0.0 if count >= 3 else gains[count - 1] * 0.65)
+    fits: tuple[float, dict[str, Any]] | None = None
+    over: tuple[float, dict[str, Any]] | None = None
+    for _ in range(probes):
+        res = ask(gain)
+        total = res["total"]
+        if total > room:
+            lo, t_lo, over = gain, total, (gain, res)
+        else:
+            hi, t_hi = gain, total
+            if total:
+                fits = (gain, res)
+            if gain == 0 or total >= room * 0.35:
+                break
+        if t_lo and t_hi is not None:
+            share = math.log(t_lo / (room * 0.7)) / math.log(t_lo / max(t_hi, 0.5))
+            gain = lo + (hi - lo) * min(0.85, max(0.15, share))
+        else:
+            gain = (lo + hi) / 2
+    return fits or over
+
+
+def run_ladder(
+    kind: str, s: dict[str, Any], tq: dict[str, Any], contribution: dict[str, Any], catalog: trade_api.TradeCatalog, client: trade_api.TradeClient,
+    max_ex: float, min_ex: float | None, level: int, mode: str, memory: dict[str, Any], key: str, dry_run: bool, stopped: str | None,
+) -> Any:
+    """Yields (search record, listings) for every step of one ladder."""
+    if kind == "paired":
+        if not (s.get("avoidHazards") and risky_stats(tq)):
+            return
+        steps = [("damagePct", 1)]
+    elif kind == "craft":
+        steps = [("typicalGainPct", 2)]
+    else:
+        damage, defence = [("damagePct", 1), ("damagePct", 3), ("damagePct", 2)], [("ehpPct", 2)]
+        steps = {"dps": damage, "tank": [("ehpPct", 1), ("ehpPct", 3), ("ehpPct", 2), ("damagePct", 1)]}.get(mode, damage + defence)
+    room = min(PAGE, 2 * int(s["results"]))
+    dead = set(memory.get(f"{key}|unsold") or [])
+    limit = client.max_complexity
+    done: set[tuple[str, int]] = set()
+    for axis, count in steps:
+        stats = ladder_stats(tq, s, catalog, axis, dead)
+        count = min(count, len(stats))
+        if not count or (axis, count) in done:
+            continue
+        done.add((axis, count))
+        # The step with the widest choice also takes items that lack what a rune can give back
+        runes = kind == "craft" or (kind == "ladder" and (axis, count) == ("damagePct", 2))
+        base = {"slotName": tq["slotName"], "kind": kind, "budgetEx": round(max_ex)}
+        plan: dict[str, Any] | None = None
+
+        def build(gain: float) -> dict[str, Any]:
+            nonlocal plan
+            plan = ladder_query(kind, s, tq, contribution, catalog, max_ex, min_ex, level, limit, stats, count, gain, runes)
+            if not plan:
+                raise ConfigError(
+                    f"{tq['slotName']}: the requirements leave no room in the query for the build's own stats. "
+                    "Remove a requirement, or set POESESSID to use your login's higher limit."
+                )
+            return plan
+
+        def ask(gain: float) -> dict[str, Any]:
+            nonlocal limit
+            while True:
+                p = build(gain)
+                try:
+                    return {**client.search(p["query"], p["sort"]), "plan": p}
+                except trade_api.QueryTooComplex:
+                    limit -= 10
+                    if limit < 60:
+                        raise
+
+        step_key = f"{key}|{kind}|{axis}|{count}"
+        start = memory.get(step_key)
+        gains = [r["gain"] for r in stats]
+        if dry_run or stopped:
+            p = build(start if start is not None else (0.0 if count >= 3 else gains[count - 1] * 0.65))
+            yield {**base, **{k: p[k] for k in ("query", "sort", "describe", "coarse")}, "url": trade_api.search_url(client.realm, client.league, trade_api.encode_query_id(p["query"])), "error": stopped}, []
+            continue
+        try:
+            hit = climb(ask, gains, count, room, start)
+            if not hit:
+                continue
+            gain, res = hit
+            p = res["plan"]
+            ids = res["result"]
+            whole = res["total"] <= room
+            if not whole:
+                # Too many even so: also ask for the lists by two other stats and read what ranks high in several
+                lists = [ids] + [client.search(p["query"], {f"stat.{r['id']}": "desc"})["result"] for r in p["stats"][1:3]]
+                merit: dict[str, float] = {}
+                for found in lists:
+                    for n, i in enumerate(found):
+                        merit[i] = merit.get(i, 0) + 1 / (10 + n)
+                ids = sorted(merit, key=lambda i: -merit[i])
+            entries = client.fetch(ids[:room], res["id"])
+        except trade_api.RateBudgetExceeded as exc:
+            stopped = str(exc)
+            yield {**base, **{k: plan[k] for k in ("query", "sort", "describe", "coarse")}, "url": trade_api.search_url(client.realm, client.league, trade_api.encode_query_id(plan["query"])), "error": stopped}, []  # type: ignore[index]
+            continue
+        except trade_api.TradeError as exc:
+            yield {**base, **{k: plan[k] for k in ("query", "sort", "describe", "coarse")}, "error": str(exc)}, []  # type: ignore[index]
+            continue
+        memory[step_key] = round(gain, 3)
+        banned = set(p["excludeLocally"])
+        kept = [e for e in entries if not item_stat_ids(e) & banned]
+        if count == 1 and kind == "ladder":
+            # A stat that never appears while a weaker one does is not for sale. Without the whole answer this only holds
+            # for the stats the lists were sorted by: items that have them would have come first
+            seen = set().union(*(item_stat_ids(e) for e in entries)) if entries else set()
+            weakest = min((r["gain"] for r in p["stats"] if r["id"] in seen), default=float("inf"))
+            dead |= {r["id"] for r in p["stats"] if r["id"] not in seen and r["gain"] >= weakest and (whole or r in p["stats"][:3])}
+            memory[f"{key}|unsold"] = sorted(dead)
+        yield {
+            **base, **{k: p[k] for k in ("query", "sort", "describe")}, "coarse": False, "url": res["url"], "total": res["total"], "inexact": res["inexact"],
+            "linkMatchesQuery": res["linkMatchesQuery"], "read": len(entries), "leftOut": len(entries) - len(kept), "whole": whole,
+        }, kept
 
 
 def _missing_stats(plan: dict[str, Any], entries: list[dict[str, Any]], total: int) -> set[str]:
@@ -526,6 +726,7 @@ def run_searches(
     level = int((analysis.get("character") or {}).get("level") or 100)
     contributions = {c["slotName"]: c for c in analysis.get("slotContributions") or []}
     dead_by_key = _load_dead_stats()
+    memory = dead_by_key.setdefault("ladder", {})  # where each ladder ended last time: a good place to start
     candidates: list[dict[str, Any]] = []
     searches: list[dict[str, Any]] = []
     stopped: str | None = None
@@ -546,12 +747,20 @@ def run_searches(
         slot_key = f"{tq['category']}|{round(max_ex)}|{','.join(w['id'] for w in (tq.get('topWeights') or [])[:4])}"
         found: dict[str, dict[str, Any]] = {}
 
-        # Items found for one ring are tested in both ring slots; only "keep" depends on the ring being replaced
+        # Items found for one ring are tested in both ring slots; only searches that replace what the ring gives differ
         twin = searched_rings.get(json.dumps(s, sort_keys=True)) if tq["category"] == "accessory.ring" else None
         for kind in s["searches"]:
-            if twin and kind != "keep":
+            if twin and kind not in ("keep", *LADDER_KINDS):
                 continue
-            # Kept per kind: a stat crowded out of the paired results can still be the best one in the normal search
+            if kind in LADDER_KINDS:
+                for record, entries in run_ladder(kind, s, tq, contribution, catalog, client, max_ex, min_ex, level, cfg["mode"], memory, slot_key, dry_run, stopped):
+                    searches.append(record)
+                    stopped = record.get("error") if "asks to wait" in str(record.get("error")) or "used up" in str(record.get("error")) else stopped
+                    for rank, entry in enumerate(entries, 1):
+                        if entry.get("id") and entry["id"] not in found:
+                            found[entry["id"]] = to_candidate(entry, slot, {"url": record["url"], "kind": kind}, rank, rates_ex)
+                continue
+            # Kept per kind: what one search cannot find may still be the best stat of another
             dead_key = f"{kind}|{slot_key}"
             dead = set(dead_by_key.get(dead_key) or [])
             max_weights, limit, rounds = 35, client.max_complexity, 0
@@ -602,7 +811,7 @@ def run_searches(
         if not dry_run:
             print(f"      {slot}: {len(found)} items{f' and those of {twin}' if twin else ''}", flush=True)
 
-    if dead_by_key and not dry_run:
+    if not dry_run:
         DEAD_STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
         DEAD_STATS_PATH.write_text(json.dumps(dead_by_key), encoding="utf-8")
     return candidates, searches

@@ -599,6 +599,28 @@ local function patchRawWithRunes(rawText, runesList)
 	return table.concat(patched, "\n")
 end
 
+-- Best plain rune per attribute and resistance that can go into this base: { cold = { name =, value = }, ... }
+local RUNE_STATS = {
+	strength = "^%+(%d+) to Strength$", dexterity = "^%+(%d+) to Dexterity$", intelligence = "^%+(%d+) to Intelligence$",
+	fire = "^%+(%d+)%% to Fire Resistance$", cold = "^%+(%d+)%% to Cold Resistance$", lightning = "^%+(%d+)%% to Lightning Resistance$",
+}
+function M.repairRunes(item, level)
+	local best = {}
+	if not (item and item.base and item.base.tags and item.base.tags.armour) then return best end
+	for name, bySlot in pairs(build.data.itemMods.Runes or {}) do
+		local rune = bySlot.armour
+		if rune and rune.type == "Rune" and not rune.limit and #rune == 1 and (rune.levelReq or 0) <= level then
+			for stat, pattern in pairs(RUNE_STATS) do
+				local value = tonumber(rune[1]:match(pattern))
+				if value and (not best[stat] or value > best[stat].value or (value == best[stat].value and name < best[stat].name)) then
+					best[stat] = { name = name, value = value }
+				end
+			end
+		end
+	end
+	return best
+end
+
 local function resolveCatalystIndex(nameOrIdx)
 	if tonumber(nameOrIdx) then
 		local idx = tonumber(nameOrIdx)

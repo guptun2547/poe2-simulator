@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import gzip
 import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import pob_common
 import pob_guides
 import pob_trade
 import trade_api
+import trade_craft
 import trade_plan
 
 FIXTURES = ROOT_DIR / "tests" / "fixtures"
@@ -145,19 +147,24 @@ def test_hazardous_mods_are_avoided(_: Path) -> None:
     cfg = trade_plan.load_config(None, {}, cat)
 
     def ids(kind: str, **over: Any) -> set[str] | None:
-        plan = trade_plan.build_search(kind, {**trade_plan.slot_settings(cfg, "Ring 1"), **over}, hazard_ring(cat), {"mustReplace": {"fire": 30}}, cat, 600, None, 95, 100, set())
+        s = {**trade_plan.slot_settings(cfg, "Ring 1"), **over}
+        plan = trade_plan.build_search(kind, s, hazard_ring(cat), {"mustReplace": {"fire": 30}}, cat, 600, None, 95, 100, set())
         return {f["id"] for g in plan["query"]["stats"] for f in g["filters"]} if plan else None
 
     check(FIRE not in ids("best") and FIRE not in ids("keep"), "a mod that causes a baby ignite must not be searched for")
-    check(FIRE in ids("paired"), "the paired search is where that mod is wanted")
-    check(FIRE in ids("best", avoidHazards=False) and ids("paired", avoidHazards=False) is None, "avoidHazards can be switched off")
+    check(FIRE in ids("best", avoidHazards=False), "avoidHazards can be switched off")
     check(FIRE in ids("best", weights={"flat fire": 2.0}), "an explicit weight in the config wins")
-    weakest = ring_query(cat)
-    weakest["topWeights"] = [*weakest["topWeights"][1:], {**weakest["topWeights"][0], "typicalGainPct": 0.1, "hazard": "BABY_IGNITE_HAZARD"}]
-    plan = trade_plan.build_search("paired", trade_plan.slot_settings(cfg, "Ring 1"), weakest, {}, cat, 600, None, 95, 100, set())
-    check(FIRE in {f["id"] for g in plan["query"]["stats"] for f in g["filters"]}, "a paired search without the risky mod repeats the normal one")
-    safe = trade_plan.build_search("paired", trade_plan.slot_settings(cfg, "Ring 1"), ring_query(cat), {}, cat, 600, None, 95, 100, set())
-    check(safe is None, "no paired search without a hazard")
+
+    def ladder(kind: str, query: dict[str, Any], **over: Any) -> list[dict[str, Any]]:
+        a = {"character": {"level": 95}, "tradeQueries": [query], "slotContributions": []}
+        return trade_plan.run_searches(a, {**cfg, "searches": [kind], **over}, FakeClient([]), cat, {"ratesEx": RATES}, dry_run=True)[1]
+
+    def groups(search: dict[str, Any], kind: str) -> set[str]:
+        return {f["id"] for g in search["query"]["stats"] if g["type"] == kind for f in g["filters"]}
+
+    check(all(FIRE not in groups(x, "count") for x in ladder("ladder", hazard_ring(cat))), "the ladder must avoid it too")
+    check(FIRE in groups(ladder("paired", hazard_ring(cat))[0], "and"), "the paired search is where that mod is wanted")
+    check(ladder("paired", ring_query(cat)) == [] and ladder("paired", hazard_ring(cat), avoidHazards=False) == [], "no paired search without a hazard")
 
 
 def test_exclusion_keeps_the_ranking(_: Path) -> None:
@@ -182,7 +189,7 @@ def test_exclusion_keeps_the_ranking(_: Path) -> None:
 def test_search_errors_are_not_empty_results(_: Path) -> None:
     cat = catalog()
     listing = json.loads((FIXTURES / "trade_listing.json").read_text(encoding="utf-8"))
-    cfg = trade_plan.load_config(None, {}, cat)
+    cfg = {**trade_plan.load_config(None, {}, cat), "searches": ["best"]}
     analysis = {"character": {"level": 95}, "tradeQueries": [ring_query(cat)], "slotContributions": []}
     cands, searches = trade_plan.run_searches(analysis, cfg, FakeClient([listing], complexity_limit=85), cat, {"ratesEx": RATES})
     check(len(cands) == 1 and cands[0]["searchUrl"] == searches[0]["url"], "a simpler query must be tried, and its link reported")
@@ -211,30 +218,12 @@ def test_requests_are_not_wasted(_: Path) -> None:
     cands, searches = trade_plan.run_searches({"character": {"level": 95}, "tradeQueries": [belt], "slotContributions": []}, {**cfg, "searches": ["best"]}, client, cat, {"ratesEx": RATES})
     check(len(client.asked) == 2 and len(cands) == 1 and searches[0]["total"] == 1, f"mods of a unique must be replaced after one empty search: {len(client.asked)}")
 
-    class Crowded(FakeClient):
-        def search(self, query: dict[str, Any], sort: dict[str, str]) -> dict[str, Any]:
-            paired = any(f["id"] == FIRE for g in query["stats"] for f in g["filters"])
-            self.entries = fiery if paired else resisting
-            return super().search(query, sort)
-
-    flat = [m for m in listing["item"]["explicitMods"] if FIRE in m["hash"]]
-    rest = [m for m in listing["item"]["explicitMods"] if FIRE not in m["hash"]]
-    fiery = [{**listing, "id": f"f{i}", "item": {**listing["item"], "explicitMods": flat}} for i in range(12)]
-    resisting = [{**listing, "id": f"r{i}", "item": {**listing["item"], "explicitMods": rest}} for i in range(12)]
-    one_ring = {"character": {"level": 95}, "tradeQueries": [hazard_ring(cat)], "slotContributions": []}
-    fire_damage = cat.resolve("fire damage")
-    for run in ("first", "with what the paired search taught"):
-        client = Crowded([])
-        trade_plan.run_searches(one_ring, cfg, client, cat, {"ratesEx": RATES})
-        check(fire_damage in {f["id"] for g in client.asked[0]["stats"] for f in g["filters"]}, f"{run} run: the paired search must not cost the normal one a stat")
-    trade_plan.DEAD_STATS_PATH.unlink()
-
     rings = [hazard_ring(cat), {**hazard_ring(cat), "slotName": "Ring 2"}]
     analysis = {"character": {"level": 95}, "tradeQueries": rings, "slotContributions": []}
-    _, searches = trade_plan.run_searches(analysis, cfg, FakeClient([listing]), cat, {"ratesEx": RATES})
-    check([(x["slotName"], x["kind"]) for x in searches] == [("Ring 1", "best"), ("Ring 1", "paired")], f"{[(x['slotName'], x['kind']) for x in searches]}")
+    _, searches = trade_plan.run_searches(analysis, {**cfg, "searches": ["best"]}, FakeClient([listing]), cat, {"ratesEx": RATES})
+    check([(x["slotName"], x["kind"]) for x in searches] == [("Ring 1", "best")], f"{[(x['slotName'], x['kind']) for x in searches]}")
     own = trade_plan.load_config(None, {}, cat)
-    own["slots"] = {"Ring 2": {"budget": "1 div"}}
+    own.update(slots={"Ring 2": {"budget": "1 div"}}, searches=["best"])
     _, searches = trade_plan.run_searches(analysis, own, FakeClient([listing]), cat, {"ratesEx": RATES})
     check({x["slotName"] for x in searches} == {"Ring 1", "Ring 2"}, "a ring slot with its own settings needs its own search")
 
@@ -243,6 +232,122 @@ def test_requests_are_not_wasted(_: Path) -> None:
     client._request = lambda kind, url, payload=None: urls.append(url) or {"result": [{"id": i} for i in url.split("/fetch/")[1].split("?")[0].split(",")]}  # type: ignore[method-assign]
     client.fetch(["a", "b"], "q")
     check([e["id"] for e in client.fetch(["b", "c"], "q")] == ["b", "c"] and "/fetch/c?" in urls[1], f"listings already read must not be read again: {urls}")
+
+
+class Market(FakeClient):
+    """Gloves that answer the queries the way the site does: requirements, counted stats with minimums, sorting, 50 names per search."""
+
+    def __init__(self, items: list[dict[str, float]]):
+        super().__init__([])
+        self.items = {f"g{i}": stats for i, stats in enumerate(items)}
+        self.requests = 0
+
+    def search(self, query: dict[str, Any], sort: dict[str, str]) -> dict[str, Any]:
+        self.requests += 1
+        if trade_plan.complexity(query) > self.limit:
+            raise trade_api.QueryTooComplex("Query is too complex")
+
+        def has(stats: dict[str, float], f: dict[str, Any]) -> bool:
+            return f["id"] in stats and stats[f["id"]] >= (f.get("value") or {}).get("min", 0)
+
+        hits = [i for i, st in self.items.items() if all(
+            sum(has(st, f) for f in g["filters"]) >= (len(g["filters"]) if g["type"] == "and" else g["value"]["min"]) for g in query["stats"])]
+        key = next(iter(sort)).replace("stat.", "")
+        hits.sort(key=lambda i: -self.items[i].get(key, 0))
+        qid = trade_api.encode_query_id(query)
+        return {"id": qid, "url": trade_api.search_url(self.realm, self.league, qid), "linkMatchesQuery": True, "total": len(hits), "inexact": False, "result": hits[:50]}
+
+    def fetch(self, ids: list[str], query_id: str) -> list[dict[str, Any]]:
+        new = [i for i in ids if i not in self.listings]
+        self.requests += (len(new) + 9) // 10
+        for i in new:
+            mods = [{"description": "x", "hash": f"stat.{sid}"} for sid in self.items[i]]
+            self.listings[i] = {"id": i, "item": {"baseType": "Mitts", "rarity": "Rare", "explicitMods": mods}, "listing": {"price": {"amount": 1, "currency": "divine"}}}
+        return [self.listings[i] for i in ids]
+
+
+def test_ladder_finds_the_best(_: Path) -> None:
+    cat = catalog()
+    cfg = {**trade_plan.load_config(None, {"mode": "dps"}, cat), "searches": ["ladder"]}
+    names = ["ignite magnitude", "Damaging Ailments deal damage #% faster", "#% increased Magnitude of Ailments you inflict", "#% increased Projectile Damage", "Adds # to # Physical Damage to Attacks", "#% increased Curse Magnitudes", "life"]
+    ids = [cat.resolve(n) for n in names]
+    typical = dict(zip(ids, (35.0, 14.0, 21.0, 26.0, 14.0, 22.0, 83.0)))
+    gains = dict(zip(ids, (8.5, 5.5, 5.1, 4.5, 3.3, 9.0, 1.5)))
+    dex = trade_plan.KEEP_STATS["dexterity"]
+    unsold = cat.resolve("#% increased Curse Magnitudes")  # the best one on paper, but nobody sells it
+    rnd = random.Random(7)
+    items = []
+    for _i in range(6000):
+        st = {i: round(typical[i] * rnd.uniform(0.3, 1.25), 1) for i in ids if i != unsold and rnd.random() < 0.22}
+        if rnd.random() < 0.5:
+            st[dex] = 30.0
+        items.append(st)
+    query = {"slotName": "Gloves", "category": "armour.gloves", "topWeights": [
+        {"id": i, "label": cat.text[i], "weight": gains[i] * 10 / typical[i], "typicalGainPct": gains[i], "damagePct": gains[i], "ehpPct": 0.0} for i in sorted(ids, key=lambda i: -gains[i])]}
+    analysis = {"character": {"level": 95}, "tradeQueries": [query], "slotContributions": [{"slotName": "Gloves", "mustReplace": {"dexterity": 27}}]}
+    market = Market(items)
+    cands, searches = trade_plan.run_searches(analysis, cfg, market, cat, {"ratesEx": RATES})
+
+    def value(name: str) -> float:
+        return sum(gains[i] * v / typical[i] for i, v in market.items[name].items() if i in gains)
+
+    wearable = sorted((i for i, st in market.items.items() if dex in st), key=value, reverse=True)
+    read = {c["id"] for c in cands}
+    check(wearable[0] in read and len(read & set(wearable[:10])) >= 6, f"best read: {wearable[0] in read}, of the top ten: {len(read & set(wearable[:10]))}")
+    check(all(dex in market.items[i] for i in read) and len(read) <= 120, f"only items that keep the build intact: {len(read)}")
+    first = market.requests
+    check(first <= 30, f"too many requests: {first}")
+    counted = [{f["id"] for g in x["query"]["stats"] if g["type"] == "count" for f in g["filters"]} for x in searches]
+    check(unsold in counted[0] and not any(unsold in c for c in counted[1:]), "a stat nobody sells must give up its place")
+    again = Market(items)
+    trade_plan.run_searches(analysis, cfg, again, cat, {"ratesEx": RATES})
+    check(again.requests < first, f"the next run starts where this one ended: {again.requests} vs {first}")
+    trade_plan.DEAD_STATS_PATH.unlink(missing_ok=True)
+
+    same = [{ids[0]: 35.0, ids[1]: 14.0, dex: 30.0}] * 300  # nothing tells these apart
+    crowd = Market(same)
+    cands, searches = trade_plan.run_searches(analysis, cfg, crowd, cat, {"ratesEx": RATES})
+    check(cands and any(x.get("whole") is False for x in searches), "a crowd that no demand can split is read in part, and the report says so")
+    trade_plan.DEAD_STATS_PATH.unlink(missing_ok=True)
+
+
+def test_open_modifiers(_: Path) -> None:
+    def item(*tiers: str, **over: Any) -> dict[str, Any]:
+        mods = [{"description": "x", "hash": f"stat.explicit.stat_{n}", "mods": [{"name": f"m{n}", "tier": t}]} for n, t in enumerate(tiers)]
+        return {"item": {"rarity": "Rare", "baseType": "Vaal Mitts", "explicitMods": mods, **over}}
+
+    check(trade_craft.open_affixes(item("P1", "P2", "S1")) == {"Prefix": 1, "Suffix": 2}, "open places")
+    check(trade_craft.open_affixes(item("P1", "P2", "P3", "S1", "S2", "S3")) == {}, "a full item")
+    check(trade_craft.open_affixes(item("P1", corrupted=True)) == {} and trade_craft.open_affixes(item("P1", mirrored=True)) == {}, "nothing can be added to these")
+    check(trade_craft.open_affixes(item("P1", "S1", baseType="Ruby")) == {"Prefix": 1, "Suffix": 1}, "jewels have two of each")
+    hybrid = item("P1", "S1")
+    hybrid["item"]["explicitMods"].append({"description": "y", "hash": "stat.explicit.stat_9", "mods": [{"name": "m0", "tier": "P1"}]})
+    check(trade_craft.open_affixes(hybrid) == {"Prefix": 2, "Suffix": 2}, "two lines of one modifier use one place")
+    unknown = item("P1")
+    unknown["item"]["explicitMods"].append("Unrevealed")
+    check(trade_craft.open_affixes(unknown) == {}, "an unknown modifier must not count as room")
+
+
+def test_crafting_outlook(_: Path) -> None:
+    build, w = FIXTURES / "build9.xml", pob_trade.RANK_WEIGHTS["balanced"]
+    raw = "Rarity: RARE\nHot Hands\nDestroyer Mitts\nItem Level: 81\nQuality: 20\nSockets: S S\nImplicits: 0\n39% increased Ignite Magnitude\n+100 to maximum Life\n+36 to Dexterity"
+    mods = [("3791899485", "Hot", "P1"), ("3299347043", "Fit", "P2"), ("3261801346", "of X", "S1")]
+    entry = {"item": {"rarity": "Rare", "baseType": "Destroyer Mitts", "sockets": [{}, {}], "explicitMods": [{"description": "x", "hash": f"stat.explicit.stat_{h}", "mods": [{"name": n, "tier": t}]} for h, n, t in mods]}}
+    row = {"id": "hands", "slotName": "Gloves", "rawText": raw, "ilvl": 81, "entry": entry}
+    sim = pob_trade.simulate(build, {"profile": "auto"}, [row])[0]
+    check(sim["breaks"] and all("ColdRes" in b for b in sim["breaks"]), f"the test item lacks cold resistance only: {sim['breaks']}")
+    row.update(gain=5.0, newHazards=[], safe=False, breaks=sim["breaks"])
+    cursed = {**row, "id": "corrupted", "entry": {"item": {**entry["item"], "corrupted": True}}}
+    fixed = trade_craft.repair_with_runes(build, {"profile": "auto"}, [row, cursed], w)
+    check([f["id"] for f in fixed] == ["hands"], f"{[f['id'] for f in fixed]}")
+    check(fixed[0]["runeSwap"].endswith("-> Perfect Glacial Rune") and ";" not in fixed[0]["runeSwap"] and fixed[0]["breaks"] == [], f"one cold rune is enough: {fixed[0]['runeSwap']}")
+    check(trade_craft.outlook(build, {"profile": "auto"}, [row], w, set(), {}) == [], "an item that breaks the build is not a base for crafting")
+    out = trade_craft.outlook(build, {"profile": "auto"}, fixed, w, set(), {"greater-exalted-orb": 4.5})
+    check(len(out) == 1 and out[0]["open"] == {"Prefix": 1, "Suffix": 2} and 0 < out[0]["useful"] < out[0]["possible"], f"{out}")
+    texts = [b["text"] for b in out[0]["best"]]
+    check(not any("to maximum Life" in t or "to Dexterity" in t for t in texts), f"a modifier the item already has cannot come again: {texts}")
+    check(any("Fire damage to Attacks" in t for t in out[0]["harmful"]), "flat fire is a risk of this craft and has to be named")
+    check(all(b["dPrimaryMetric"] > fixed[0]["dPrimaryMetric"] or b["dTotalEHP"] > fixed[0]["dTotalEHP"] for b in out[0]["best"]), "useful means better than now")
 
 
 def test_prices(_: Path) -> None:

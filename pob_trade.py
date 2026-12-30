@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import trade_api
+import trade_craft
 import trade_plan
 from pob_common import ROOT_DIR, BuildImportError, describe_import, fmt_num, fmt_pct, load_build_xml, run_engine_json
 from pob_sim import run_pob_sim
@@ -280,7 +281,7 @@ def find_upgrades(
         candidates, searches = trade_plan.run_searches(analysis, cfg, client, catalog, rates, dry_run)
         if candidates:
             saved.write_text(json.dumps({"candidates": candidates, "searches": searches}, ensure_ascii=False), encoding="utf-8")
-    result: dict[str, Any] = {"rates": rates, "searches": searches, "mode": cfg["mode"], "maxLoss": cfg["maxLoss"], "picks": [], "upgrades": [], "tradeOffs": [], "pairs": []}
+    result: dict[str, Any] = {"rates": rates, "searches": searches, "mode": cfg["mode"], "maxLoss": cfg["maxLoss"], "picks": [], "upgrades": [], "tradeOffs": [], "pairs": [], "repaired": [], "crafts": []}
     if dry_run:
         return result
     slots = [t["slotName"] for t in analysis.get("tradeQueries") or [] if trade_plan.slot_settings(cfg, t["slotName"])["enabled"]]
@@ -295,13 +296,22 @@ def find_upgrades(
         swaps = find_swaps(xml_path, options, analysis, cfg, base_hazards)
         pairs = pair_items(xml_path, options, ranked["eligible"], swaps, cfg, base_hazards)
 
+    crafts: list[dict[str, Any]] = []
+    repaired: list[dict[str, Any]] = []
+    if cfg["craftIdeas"] and ranked["eligible"]:
+        print("      Looking at what one more modifier could add...", flush=True)
+        # A big EHP loss may be what the open modifier repairs, but an item that is worse overall is no start
+        starts = [r for r in ranked["eligible"] if r["gain"] > 0 or max(r["dPrimaryMetric"], r["dTotalEHP"]) >= BIG_GAIN]
+        repaired = trade_craft.repair_with_runes(xml_path, options, starts, RANK_WEIGHTS[cfg["mode"]])
+        crafts = trade_craft.outlook(xml_path, options, repaired + starts, RANK_WEIGHTS[cfg["mode"]], base_hazards, rates["ratesEx"])[:5]
+
     wanted = int(cfg["verifyTop"])
     picks = pick(ranked["upgrades"], 10)
     trade_offs = ranked["tradeOffs"][:5]
     links: dict[str, dict[str, Any]] = {}
-    if wanted and (picks or pairs or trade_offs):
+    if wanted and (picks or pairs or trade_offs or crafts or repaired):
         # What can be bought and worn comes first
-        order = [p for p in picks if p["safe"]][:4] + [p["item"] for p in pairs[:6]] + picks + trade_offs + [p["item"] for p in pairs]
+        order = [p for p in picks if p["safe"]][:4] + [p["item"] for p in pairs[:3]] + repaired[:3] + [c["item"] for c in crafts[:2]] + picks + trade_offs + [p["item"] for p in pairs]
         print(f"      Checking the links of up to {wanted} items...", flush=True)
         links = verify_links(client, catalog, order, wanted, cfg["listing"])
     gone = {i for i, x in links.items() if x["state"] == "gone"}
@@ -313,6 +323,8 @@ def find_upgrades(
     result.update(
         picks=out(picks), upgrades=out(ranked["upgrades"]), tradeOffs=out(trade_offs), closest=out(ranked["rejected"][:5]),
         pairs=[{**p, "item": out([p["item"]])[0]} for p in pairs if p["id"] not in gone],
+        repaired=out(repaired[:6]),
+        crafts=[{**c, "item": out([c["item"]])[0]} for c in crafts if c["id"] not in gone],
         swaps=[{"text": x["text"], "fixes": x["fixes"], "dPrimaryMetric": x["result"]["dPrimaryMetric"]} for x in swaps],
         stats=ranked["stats"], failures=ranked["failures"], siteSearches=client.searches,
     )
@@ -359,7 +371,7 @@ def render(result: dict[str, Any], analysis: dict[str, Any]) -> list[str]:
         )
         listed = [*result["picks"], *result["tradeOffs"]]
         known = {p["id"] for p in listed}
-        listed += {p["id"]: p["item"] for p in result["pairs"] if p["id"] not in known}.values()
+        listed += {p["id"]: p["item"] for p in [*result["pairs"], *({"id": r["id"], "item": r} for r in result.get("repaired", [])), *result.get("crafts", [])] if p["id"] not in known}.values()
         numbered = list(enumerate(listed, 1))
         n = len(result["picks"])
         safe = [(i, p) for i, p in numbered[:n] if p["safe"]]
@@ -373,6 +385,30 @@ def render(result: dict[str, Any], analysis: dict[str, Any]) -> list[str]:
                 "", *(f"- `{name}`: {about}" for name, about in {p["to"]: p["about"] for p in result["pairs"] if p.get("about")}.items()),
                 "", "_\"Item adds\" is what the purchase brings on top of the free swap. The support you give up may matter for things that are not scored: area, extra projectiles, fuse time, ground effects. List it under keepSupports to protect it. A bonus with a condition (such as \"against Ignited enemies\") is counted as if the condition always holds._",
             ]
+        if result.get("repaired"):
+            of = {p["id"]: i for i, p in reversed(numbered)}
+            lines += [
+                "", "### Fits after changing its runes", f"| # | Slot | Item | Price | Runes to change | Δ{metric} | ΔEHP | Link |", "|---:|---|---|---:|---|---:|---:|---|",
+                *(f"| {of[r['id']]} | {r['slotName']} | {r['displayName']} | {_price(r)} | {r['runeSwap']} | {fmt_pct(r['dPrimaryMetric'])} | {fmt_pct(r['dTotalEHP'])} | {_link(r)} |" for r in result["repaired"]),
+                "", "_Compared with your current runes in the new item. This result is certain, unlike adding a modifier. The price of the runes is not included._",
+            ]
+        if result.get("crafts"):
+            of = {p["id"]: i for i, p in reversed(numbered)}
+            orb = result["crafts"][0]
+            lines += [
+                "", "### Good now, and can still be crafted on", f"| # | Item | Price | Now Δ{metric} | Now ΔEHP | Open | Useful / possible mods | Best that could be added | Link |", "|---:|---|---:|---:|---:|---|---:|---|---|",
+                *(
+                    f"| {of[c['id']]} | {c['item']['slotName']}: {c['item']['displayName']} | {_price(c['item'])} | {fmt_pct(c['item']['dPrimaryMetric'])} | {fmt_pct(c['item']['dTotalEHP'])} | "
+                    f"{'after ' + c['item']['runeSwap'] + ', ' if c['item'].get('runeSwap') else ''}{', '.join(f'{n} {side.lower()}' for side, n in c['open'].items() if n)} | {c['useful']} / {c['possible']} | "
+                    + "<br>".join(f"{b['text']} ({b['side'].lower()}): {metric} {fmt_pct(b['dPrimaryMetric'])}, EHP {fmt_pct(b['dTotalEHP'])}" for b in c["best"][:2]) + f" | {_link(c['item'])} |"
+                    for c in result["crafts"]
+                ),
+                "", f"_One {orb['orb']} (~{fmt_num(orb['orbEx'])} ex) adds one random modifier to an open place. The mods shown are middle rolls. How likely each one is, is not public: \"useful / possible\" counts kinds of modifiers and is not a chance. "
+                "Check the item in game before crafting._",
+            ]
+            harmful = sorted({h for c in result["crafts"] for h in c["harmful"]})
+            if harmful:
+                lines.append(f"- Careful, these could be added too and would create a hazard: {'; '.join(harmful[:4])}")
         if unsafe:
             lines += ["", "### Stronger, but only after fixing what they break", *_table(unsafe, metric)]
         if result["tradeOffs"]:
@@ -395,6 +431,7 @@ def render(result: dict[str, Any], analysis: dict[str, Any]) -> list[str]:
             lines.append(f"- **{s['slotName']}** ({s['kind']}): NOT SEARCHED, {s['error']}{link}")
             continue
         rough = " **Sorted by one stat only: these requirements leave no room for the full ranking without a login.**" if s.get("coarse") else ""
+        rough = f"{rough} **Too many even at the strictest step: only the best of several sort orders were read.**" if s.get("whole") is False else rough
         total = f"{s['total']}{'+' if s.get('inexact') else ''} listings, read {s['read']}{', left out ' + str(s['leftOut']) if s.get('leftOut') else ''}" if "total" in s else "not run"
         flag = "" if s.get("linkMatchesQuery", True) else " **(link differs from the query)**"
         lines.append(f"- **{s['slotName']}** ({s['kind']}): [open]({s['url']}){flag} ({total}): {s['describe']}{rough}")
