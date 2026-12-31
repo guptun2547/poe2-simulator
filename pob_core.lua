@@ -104,6 +104,17 @@ function M.patchPoE2RuntimeData()
 			d.skillStatMap["active_skill_faster_burn_%_final"] = patched
 		end
 	end
+	-- "Consumes 5 Heat if possible to ...": counts only while the condition set by patchHeat holds
+	for stat, like in pairs({
+		["ignite_effect_+%_final_if_heat_is_consumed"] = "active_skill_ignite_effect_+%_final",
+		["active_skill_all_damage_%_as_fire_if_heat_is_consumed"] = "active_skill_base_all_damage_%_to_gain_as_fire",
+	}) do
+		if d.skillStatMap[like] and not d.skillStatMap[stat] then
+			local patched = copyTable(d.skillStatMap[like])
+			table.insert(patched[1], { type = "Condition", var = "HeatConsumed" })
+			d.skillStatMap[stat] = patched
+		end
+	end
 	d._pobCorePatched101 = true
 	return true
 end
@@ -211,6 +222,7 @@ end
 
 function M.initBuild(xmlText, options)
 	options = options or {}
+	heatModelled = false
 	M.patchPoE2RuntimeData()
 	loadBuildFromXML(xmlText, options.buildName or "PoB2Engine")
 	runCallback("OnFrame")
@@ -310,6 +322,39 @@ local function isWeaponAmmoDisabled(item)
 	if not item then return false end
 	if item.baseName == "Trarthan Cannon" then return true end
 	return (item.raw or ""):find("Cannot load or fire Ammunition", 1, true) ~= nil
+end
+
+-- Heat builds up on the crossbow while a skill such as Rapid Shot fires, one per shot, and skills like Incendiary Shot
+-- spend 5 of it. PoB does not model it, so it stays off while the export is checked against PoB's own numbers.
+local heatModelled = false
+local function hasHeatSource(env)
+	local ws = env.weaponSet or 1
+	local slot = build.itemsTab.slots[ws == 2 and "Weapon 1 Swap" or "Weapon 1"]
+	if isWeaponAmmoDisabled(slot and slot.selItemId > 0 and build.itemsTab.items[slot.selItemId] or nil) then return false end
+	for _, skill in ipairs(env.player.activeSkillList or {}) do
+		if not (skill.socketGroup and skill.socketGroup["set" .. ws] == false) then
+			for _, ss in ipairs(skill.activeEffect.grantedEffect.statSets or {}) do
+				if findInArray(ss.stats or {}, "maximum_number_of_crossbow_heat_stacks") then return true end
+			end
+		end
+	end
+	return false
+end
+
+local function patchHeat()
+	local calcs = getCalcs()
+	if calcs._pobCoreWrappedHeat then return end
+	local origInitEnv = calcs.initEnv
+	calcs.initEnv = function(b, mode, ...)
+		local results = { origInitEnv(b, mode, ...) }
+		local env = results[1]
+		-- The game's skill window (CALCS mode, see hideoutPanel) knows no Heat
+		if heatModelled and mode ~= "CALCS" and env and env.player and hasHeatSource(env) then
+			env.modDB:NewMod("Condition:HeatConsumed", "FLAG", true, "Heat")
+		end
+		return unpack(results, 1, 4)
+	end
+	calcs._pobCoreWrappedHeat = true
 end
 
 local function isGemlingOilIgniteCandidate()
@@ -419,6 +464,8 @@ end
 
 function M.applyProfile(options)
 	options = options or {}
+	heatModelled = options.profile ~= "raw"
+	patchHeat()
 	fragmentsHit = math.min(math.max(tonumber(options.fragmentsHitPct) or 100, 1), 100) / 100
 	if options.noCurses then
 		-- Every rebuild of the config starts from an empty enemy mod list, so the immunity goes in after each one
@@ -1635,11 +1682,7 @@ function M.uncounted(state)
 
 	local heat = false
 	for _, e in ipairs(envs) do
-		for _, skill in ipairs(e.env.player.activeSkillList or {}) do
-			for _, ss in ipairs(skill.activeEffect.grantedEffect.statSets or {}) do
-				if findInArray(ss.stats or {}, "maximum_number_of_crossbow_heat_stacks") then heat = true end
-			end
-		end
+		if e.env.modDB:GetCondition("HeatConsumed") then heat = true end
 	end
 	for _, e in ipairs(envs) do
 		for _, skill in ipairs(e.env.player.activeSkillList or {}) do
@@ -1654,10 +1697,10 @@ function M.uncounted(state)
 					local okLines, lines, statOf = pcall(build.data.describeStats, okStats and stats or {}, ss.statDescriptionScope, true)
 					for _, line in ipairs(okLines and lines or {}) do
 						local stat = statOf[line]
-						if stat and not ss.statMap[stat] and not (combo and USED_BY_COMBO[stat]) then
-							-- Heat comes only from certain skills: without one this is no loss
-							if stat:find("if_heat_is_consumed", 1, true) and not heat then add(conditional, "gem", source, line)
-							else add(unread, "gem", source, line) end
+						if stat and stat:find("if_heat_is_consumed", 1, true) then
+							if not heat then add(conditional, "gem", source, line) end
+						elseif stat and not (heat and line:find("^Maximum %d+ Heat$")) and not ss.statMap[stat] and not (combo and USED_BY_COMBO[stat]) then
+							add(unread, "gem", source, line)
 						end
 					end
 				end
@@ -1917,6 +1960,7 @@ function M.evaluateBuildState(options)
 									local magEffect, effectMod, rateMod, effMult = burn.magEffect, burn.effectMod, burn.rateMod, burn.effMult
 									local activeBurnFactor = burn.active
 									local reloadPct = emergencyReloadPct(sEnv, ge)
+									local heatPct = sEnv.modDB:GetCondition("HeatConsumed") and getConstantStatValue(ss, "ignite_effect_+%_final_if_heat_is_consumed") or 0
 									local singleFire = (out.FireStoredCombinedAvg or 0) * (1 + reloadPct / 100)
 									local mergedFireExp = isMerging and (singleFire * mergedExpected) or singleFire
 									local mergedFireMin = isMerging and (singleFire * mergedMin) or singleFire
@@ -1939,6 +1983,7 @@ function M.evaluateBuildState(options)
 										mergedMax = mergedMax,
 										singleFire = singleFire,
 										reloadPct = reloadPct,
+										heatPct = heatPct,
 										detFireExpected = mergedFireExp,
 										detFireMin = mergedFireMin,
 										detFireMax = mergedFireMax,
@@ -2052,6 +2097,9 @@ function M.evaluateBuildState(options)
 				emergencyReloadPct = bestDet.reloadPct,
 				ComboIgniteDPSNoReload = M.roundNum(math.min(
 					(setup.unscalableFireAdded + bestDet.detFireExpected / (1 + bestDet.reloadPct / 100)) * bestDet.activeBurnFactor, dotCap), 1),
+				-- Likewise for the Ignite magnitude that Heat gives
+				heatIgnitePct = bestDet.heatPct,
+				ComboIgniteDPSNoHeat = M.roundNum(math.min(totalExp * bestDet.activeBurnFactor / (1 + bestDet.heatPct / 100), dotCap), 1),
 				-- The game text calls the oil's part "unscalable" and no source says what that excludes: this is the
 				-- result if Ignite magnitude does not multiply it (ComboIgniteDPS assumes that it does)
 				ComboIgniteDPSOilUnscaled = M.roundNum(math.min(

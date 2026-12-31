@@ -191,8 +191,10 @@ def test_6_reload_bonus_and_uncounted_list() -> None:
     without = source.replace(gem.group(0), gem.group(0).replace('enabled="true"', 'enabled="false"'), 1)
     rapid = gem.group(0).replace("SkillGemEmergencyReload", "SkillGemRapidShot").replace("EmergencyReloadPlayer", "RapidShotAmmoPlayer")
     rapid = rapid.replace('variantId="EmergencyReload"', 'variantId="RapidShot"').replace("Emergency Reload", "Rapid Shot")
-    with ThreadPoolExecutor(3) as pool:
-        plain, off, heated = pool.map(lambda text: page.post("/api/build", {"source": text}), (source, without, source.replace(gem.group(0), rapid, 1)))
+    hot = source.replace(gem.group(0), rapid, 1)
+    unused = source.replace(gem.group(0), rapid.replace('enabled="true"', 'enabled="false"'), 1)
+    with ThreadPoolExecutor(4) as pool:
+        plain, off, heated, cold = pool.map(lambda text: page.post("/api/build", {"source": text}), (source, without, hot, unused))
 
     combo, bare = plain["state"]["combos"][0], off["state"]["combos"][0]
     bonus = combo["emergencyReloadPct"]
@@ -214,7 +216,14 @@ def test_6_reload_bonus_and_uncounted_list() -> None:
     check(len(keys) == len(set(keys)), "a line is listed twice")
     heat = "100% more Ignite Magnitude"
     check(any(heat in t for t in lines(plain, "conditional")) and not any(heat in t for t in unread), "Heat without a source of Heat")
-    check(any(heat in t for t in lines(heated, "unread")), "Heat is not counted, and Rapid Shot does not make the page say so")
+    burn = heated["state"]["combos"][0]
+    check(plain["state"]["combos"][0]["heatIgnitePct"] == 0, "Heat without a skill that builds it")
+    check(burn["heatIgnitePct"] == 100 and not any("Heat" in t for t in lines(heated, "unread") + lines(heated, "conditional")), "Rapid Shot gives no Heat")
+    check(abs(burn["ComboIgniteDPS"] / bare["ComboIgniteDPS"] - 2) < 1e-4, "100% more Ignite magnitude does not double the Ignite")
+    check(abs(burn["ComboIgniteDPSNoHeat"] / bare["ComboIgniteDPS"] - 1) < 1e-4, "the figure without Heat is not the build without it")
+    check(cold["state"]["combos"][0]["heatIgnitePct"] == 0, "a disabled Rapid Shot still gives Heat")
+    shots = [next(x for x in b["state"]["skills"] if x["skillName"] == "Incendiary Shot")["statSets"][0]["Hideout"] for b in (off, heated)]
+    check(shots[0] == shots[1], "Heat changed the figures meant for the game's skill window")
 
 
 def main() -> int:

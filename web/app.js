@@ -303,6 +303,10 @@ function drawNotes() {
     const wait = reload && reload.statSets[0] && reload.statSets[0].Cooldown;
     facts.push(`ตัวเลขหลักรวมโบนัสกระสุน ${num(c.emergencyReloadPct)}% ของ Emergency Reload แล้ว ซึ่งกดได้${wait ? `ทุก ${num(wait, 1)} วิ` : "เป็นช่วง ๆ"} ครั้งที่ไม่ได้กด ดาเมจจะเหลือ ${num(c.ComboIgniteDPSNoReload)}`);
   }
+  if (isCombo() && comboOf(base.state).heatIgnitePct) {
+    const c = comboOf(after ? after.state : base.state);
+    facts.push(`ตัวเลขหลักรวม Ignite Magnitude ${num(c.heatIgnitePct)}% จาก Heat แล้ว ต้องยิงสกิลที่สร้าง Heat อย่าง Rapid Shot ให้ได้ 5 Heat ก่อนทุกครั้ง ถ้าไม่ได้สะสม ดาเมจจะเหลือ ${num(c.ComboIgniteDPSNoHeat)}`);
+  }
   const config = (base.profMeta || {}).appliedConfig || {};
   if (base.state.ws1.MaximumRage || base.state.ws2.MaximumRage) facts.push("Life regen หักเลือดที่สกิลอย่าง Berserk กินตอน Rage เต็มแล้ว");
   if (config.conditionEnemyInPresence) facts.push("ถือว่าศัตรูอยู่ในระยะ Presence");
