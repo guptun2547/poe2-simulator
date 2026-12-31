@@ -170,6 +170,9 @@ def test_5_fight_assumptions() -> None:
     shot = next(s for s in plain["state"]["skills"] if s["skillName"] == "Incendiary Shot")["statSets"][0]
     check(0 < shot["Hideout"]["AverageHit"] < shot["AverageHit"], f"hideout figures: {shot['Hideout']}")
 
+    low, high, mean = (shot["Hideout"][k] for k in ("MinHit", "MaxHit", "AverageHit"))
+    check(low < mean < high and mean > (low + high) / 2, f"the hideout hit is lowered by hit chance: {shot['Hideout']}")
+
     # A change is compared inside the same fight
     mutations = {"setRunes": [{"slotName": "Helmet", "runes": ["None"]}]}
     res = page.post("/api/whatif", {"source": source, "mutations": mutations, "assume": {"rage": 0}})

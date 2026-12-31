@@ -1264,8 +1264,12 @@ local function hideoutPanel(gIdx, group, activeGem, ge, ssIdx, ws)
 	local out = env and env.player and env.player.output
 	if not out then return nil end
 	local perIgnite = (out.IgniteDuration or 0) > 0 and (out.IgniteUnmitigatedDamage or 0) / out.IgniteDuration or 0
+	-- Attacks keep the hit itself under the weapon; the top level only has the average after hit chance
+	local hit = (out.TotalMax and out) or out.MainHand or out.OffHand or {}
 	local panel = {
-		AverageHit = M.roundNum(out.AverageHit or out.AverageDamage or 0, 0),
+		AverageHit = M.roundNum(hit.AverageHit or 0, 0),
+		MinHit = M.roundNum(hit.TotalMin or 0, 0),
+		MaxHit = M.roundNum(hit.TotalMax or 0, 0),
 		IgniteDPS = M.roundNum(perIgnite, 0), -- of one Ignite
 		DotDPS = M.roundNum(out.TotalDot or 0, 0), -- the skill's own damage over time, ailments not included
 	}

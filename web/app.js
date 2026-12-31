@@ -437,10 +437,10 @@ function skillNumbers(skill, now) {
 // Figures the player can look up in the game itself; the engine gives them for the imported build only
 function inGameNumbers(skill) {
   const rows = skill.statSets.filter((s) => s.Hideout).map(({ label, Hideout: h }) => [label,
-    [["ต่อครั้ง", h.AverageHit], ["Ignite ต่อวินาที", h.IgniteDPS], ["ดาเมจต่อเนื่องต่อวินาที", h.DotDPS]].filter(([, value]) => value > 0)]);
+    [["ดาเมจ", h.MaxHit, `${num(h.MinHit)}–${num(h.MaxHit)}`], ["Ignite ต่อวินาที", h.IgniteDPS], ["ดาเมจต่อเนื่องต่อวินาที", h.DotDPS]].filter(([, value]) => value > 0)]);
   if (!rows.length || after) return null;
   return el("div", { className: "ingame" }, "ค่าที่เทียบกับหน้าต่างสกิลในเกมได้ ตอนยืนใน hideout และไม่มี Rage",
-    rows.map(([label, values]) => el("div", {}, `${label}: `, values.flatMap(([name, value], i) => [i ? ", " : "", `${name} `, el("b", {}, num(value))]))));
+    rows.map(([label, values]) => el("div", {}, `${label}: `, values.flatMap(([name, value, text], i) => [i ? ", " : "", `${name} `, el("b", {}, text || num(value))]))));
 }
 
 function numberField(label, value, min, max, onChange) {
