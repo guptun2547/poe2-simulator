@@ -356,6 +356,13 @@ local GEMLING_OIL_IGNITE_LOCKS = {
 	["Virtuous Barrier"] = { set1 = true, set2 = true },
 }
 
+-- Share of a Merging shot's fragments that reach the target (options.fragmentsHitPct); set by applyProfile
+local fragmentsHit = 1
+
+local function mergedFragments(projCount, doubleChance)
+	return math.max(projCount * fragmentsHit, 1) * (1 + (doubleChance or 0) / 100)
+end
+
 local function detectBuildTraits()
 	local hasRage, hasPresence = false, false
 	for _, group in ipairs(build.skillsTab.socketGroupList or {}) do
@@ -384,6 +391,15 @@ end
 
 function M.applyProfile(options)
 	options = options or {}
+	fragmentsHit = math.min(math.max(tonumber(options.fragmentsHitPct) or 100, 1), 100) / 100
+	if options.noCurses then
+		-- Every rebuild of the config starts from an empty enemy mod list, so the immunity goes in after each one
+		local origBuildModList = build.configTab.BuildModList
+		build.configTab.BuildModList = function(self, ...)
+			origBuildModList(self, ...)
+			self.enemyModList:NewMod("Hexproof", "FLAG", true, "Config")
+		end
+	end
 	local profileMode = options.profile or "auto"
 	local meta = {
 		requestedProfile = profileMode,
@@ -1240,6 +1256,22 @@ local function computeEffectiveFireDotMult(env)
 	return (1 - res / 100) * (1 + takenInc / 100) * takenMore
 end
 
+-- What the game itself can show for a skill while standing in the hideout: buffs on, no Rage, no enemy.
+-- One fragment only for Merging skills, because the game's skill window does not add fragments together.
+local evalSingleStatSet
+local function hideoutPanel(gIdx, group, activeGem, ge, ssIdx, ws)
+	local env = evalSingleStatSet(gIdx, group, activeGem, ge, ssIdx, ws, false, "BUFFED")
+	local out = env and env.player and env.player.output
+	if not out then return nil end
+	local perIgnite = (out.IgniteDuration or 0) > 0 and (out.IgniteUnmitigatedDamage or 0) / out.IgniteDuration or 0
+	local panel = {
+		AverageHit = M.roundNum(out.AverageHit or out.AverageDamage or 0, 0),
+		IgniteDPS = M.roundNum(perIgnite, 0), -- of one Ignite
+		DotDPS = M.roundNum(out.TotalDot or 0, 0), -- the skill's own damage over time, ailments not included
+	}
+	return (panel.AverageHit > 0 or panel.IgniteDPS > 0 or panel.DotDPS > 0) and panel or nil
+end
+
 -- How many minions a skill fields. Persistent minions (skeletons, spectres, companions) reserve Spirit per
 -- copy and have no summon limit, so PoB2 reports ActiveMinionLimit = 0 for them: use the gem's Count instead.
 local function getMinionCount(out, ge, gem)
@@ -1271,7 +1303,7 @@ local function computeBurnFactor(env, skillName)
 end
 
 -- Evaluate a single socketGroup and single statSet index on weapon set ws
-local function evalSingleStatSet(gIdx, group, activeGem, ge, ssIdx, ws, suppressNoHitDamage)
+function evalSingleStatSet(gIdx, group, activeGem, ge, ssIdx, ws, suppressNoHitDamage, buffMode)
 	local ss = ge.statSets and ge.statSets[ssIdx]
 	if not ss then return nil end
 
@@ -1291,16 +1323,20 @@ local function evalSingleStatSet(gIdx, group, activeGem, ge, ssIdx, ws, suppress
 		end
 	end
 
+	local origBuffMode = build.calcsTab.input.misc_buffMode
 	local ok, resOrErr = xpcall(function()
 		activeGem.statSet[ge.id] = ssIdx
 		activeGem.statSetCalcs[ge.id] = ssIdx
 		build.skillsTab:ProcessSocketGroup(group)
-		local env = getCalcs().initEnv(build, "MAIN", { mainSocketGroup = gIdx, weaponSet = ws })
+		-- PoB2 reads the buff mode (see the Calcs tab) only in CALCS mode; MAIN is always "Effective DPS"
+		build.calcsTab.input.misc_buffMode = buffMode or origBuffMode
+		local env = getCalcs().initEnv(build, buffMode and "CALCS" or "MAIN", { mainSocketGroup = gIdx, weaponSet = ws })
 		getCalcs().perform(env, true)
 		return env
 	end, debug.traceback)
 
 	-- Always restore statSet & stats unconditionally
+	build.calcsTab.input.misc_buffMode = origBuffMode
 	if removedNoHit then
 		table.insert(ss.stats, removedPos, "display_statset_no_hit_damage")
 	end
@@ -1601,8 +1637,9 @@ function M.evaluateBuildState(options)
 							local dmChance = (ws == 2) and doubleMerging2 or doubleMerging1
 							local isMerging = ge.skillTypes and ge.skillTypes[SkillType.Merging] == true
 							local projCount = out.ProjectileCount or 1
-							local mergedExpected = isMerging and (projCount * (1 + dmChance / 100)) or projCount
-							local mergedMax = isMerging and (projCount * (dmChance > 0 and 2 or 1)) or projCount
+							local mergedExpected = isMerging and mergedFragments(projCount, dmChance) or projCount
+							local mergedMin = isMerging and mergedFragments(projCount) or projCount
+							local mergedMax = isMerging and mergedFragments(projCount, dmChance > 0 and 100 or 0) or projCount
 
 							local moreIgnDurPerPellet = getConstantStatValue(ss, "incendiary_shot_ignite_duration_+%_final_per_shotgun_pellet_hit") or 0
 							local moreIgnDurMult = (isMerging and moreIgnDurPerPellet > 0) and (1 + (moreIgnDurPerPellet * mergedExpected) / 100) or 1
@@ -1633,7 +1670,7 @@ function M.evaluateBuildState(options)
 								isMerging = isMerging,
 								doubleMergingChance = isMerging and dmChance or 0,
 								mergedProjectilesExpected = isMerging and M.roundNum(mergedExpected, 2) or projCount,
-								mergedProjectilesMin = isMerging and projCount or nil,
+								mergedProjectilesMin = isMerging and mergedMin or nil,
 								mergedProjectilesMax = isMerging and mergedMax or nil,
 								MergedAverageHit = isMerging and M.roundNum((out.AverageHit or out.AverageDamage or 0) * mergedExpected, 2) or nil,
 								MergedTotalDPS = isMerging and M.roundNum((out.TotalDPS or 0) * mergedExpected, 2) or nil,
@@ -1654,6 +1691,9 @@ function M.evaluateBuildState(options)
 									Life = M.roundNum(minionOut.Life or 0, 0),
 								} or nil,
 							}
+							if options.hideoutPanel and not isDefault and not isBuffOrUtility and not suppressNoHit then
+								ssRow.Hideout = hideoutPanel(gIdx, group, activeGem, ge, ssIdx, ws)
+							end
 							table.insert(statSetsOut, ssRow)
 
 							if suppressNoHit then
@@ -1677,7 +1717,7 @@ function M.evaluateBuildState(options)
 									local activeBurnFactor = burn.active
 									local singleFire = out.FireStoredCombinedAvg or 0
 									local mergedFireExp = isMerging and (singleFire * mergedExpected) or singleFire
-									local mergedFireMin = isMerging and (singleFire * projCount) or singleFire
+									local mergedFireMin = isMerging and (singleFire * mergedMin) or singleFire
 									local mergedFireMax = isMerging and (singleFire * mergedMax) or singleFire
 									table.insert(detonatorCandidates, {
 										groupIndex = gIdx,
@@ -1749,6 +1789,7 @@ function M.evaluateBuildState(options)
 					set2 = group.set2 ~= false,
 					includeInFullDPS = group.includeInFullDPS == true,
 					isDefault = isDefault,
+					isCurse = ge.skillTypes ~= nil and ge.skillTypes[SkillType.AppliesCurse] == true,
 					statSets = statSetsOut,
 					gems = gemListOut,
 				})
@@ -1804,6 +1845,11 @@ function M.evaluateBuildState(options)
 				ComboIgniteDPS = M.roundNum(comboExp, 1),
 				ComboIgniteDPSNoDouble = M.roundNum(comboMin, 1),
 				ComboIgniteDPSDoubled = M.roundNum(comboMax, 1),
+				-- The game text calls the oil's part "unscalable" and no source says what that excludes: this is the
+				-- result if Ignite magnitude does not multiply it (ComboIgniteDPS assumes that it does)
+				ComboIgniteDPSOilUnscaled = M.roundNum(math.min(
+					bestDet.detFireExpected * bestDet.activeBurnFactor
+						+ setup.unscalableFireAdded * bestDet.activeBurnFactor / math.max(bestDet.magEffect * bestDet.effectMod, 1), dotCap), 1),
 				EffectiveIgniteDuration = M.roundNum(bestDet.igniteDuration, 2),
 				TotalDamagePerIgnite = M.roundNum(comboExp * (bestDet.igniteDuration or 0), 0),
 			})
@@ -2086,7 +2132,7 @@ function M.createFastMetricEvaluator(baseState, opts)
 			local oilFire = (sOut.FireStoredCombinedAvg or 0) * sPermyriad
 			local dFire = dOut.FireStoredCombinedAvg or 0
 			local dProj = dOut.ProjectileCount or 1
-			local dMerged = dIsMerging and (dFire * dProj * (1 + dDmChance / 100)) or dFire
+			local dMerged = dIsMerging and (dFire * mergedFragments(dProj, dDmChance)) or dFire
 
 			local factor = baseFactor
 			if targetScope ~= "setup" and lastEnv and lastEnv.player.output == dOut then
@@ -2123,7 +2169,7 @@ function M.createFastMetricEvaluator(baseState, opts)
 			elseif pmName == "MinionCombinedDPS" and out.Minion then
 				val = (out.Minion.CombinedDPS or out.Minion.TotalDPS or 0) * getMinionCount(out, tGe, M.getGroupPrimaryActiveGem(tGroup))
 			elseif pmName == "MergedTotalDPS" and isMerging then
-				val = (out.TotalDPS or 0) * (out.ProjectileCount or 1) * (1 + dmChance / 100)
+				val = (out.TotalDPS or 0) * mergedFragments(out.ProjectileCount or 1, dmChance)
 			else
 				val = out[pmName] or out.CombinedDPS or out.TotalDPS or 0
 			end

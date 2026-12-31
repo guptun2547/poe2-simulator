@@ -76,6 +76,9 @@
 - **Reading results**:
   - `0%` in `tree` / `supports` only means no effect on the primary metric or EHP. Cooldown, AoE, extra projectiles, movement and immunities are **not** scored — never recommend refunding them on that basis alone.
   - `ComboIgniteDPS` is a model for comparing setups, not an in-game DPS reading.
+  - It is the burn per second of ONE Ignite while it burns, at full Rage, cursed Pinnacle boss, every fragment hitting. Change that with the engine options `configInputs` (`enemyIsBoss`, `multiplierRage`, `conditionEnemyIgnited`), `noCurses` and `fragmentsHitPct`, or with the fight settings on the web page.
+  - Unconfirmed: whether Ignite magnitude multiplies the oil's "unscalable" part. `ComboIgniteDPS` assumes yes, `ComboIgniteDPSOilUnscaled` assumes no. Only an in-game measurement can settle it.
+  - `Hideout` on a skill's statSet (command `inspect`) holds figures meant to be compared with the game's own skill window: buffs on, no Rage, no enemy, one fragment. Not yet compared with the game.
   - When sweeping one build in Lua, pass `metricRef = baseState.primaryMetric` to `evaluateBuildState` so every delta compares the same metric of the same skill.
 
 ## 4. Trade Search ([pob_trade.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_trade.py)) — every build

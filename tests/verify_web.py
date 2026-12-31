@@ -145,6 +145,41 @@ def test_4_bad_input_and_other_sites() -> None:
     check("เอนจิน" in Page(pob_web.Simulator(engine=broken)).post("/api/build", good, 500)["error"], "an engine failure has no message")
 
 
+def test_5_fight_assumptions() -> None:
+    page, source = Page(), BUILD9.read_text(encoding="utf-8")
+    inspect = lambda assume, want=200: page.post("/api/build", {"source": source, "assume": assume}, want)
+    combo = lambda assume: inspect(assume)["state"]["combos"][0]
+    plain = page.post("/api/build", {"source": source})
+    usual = plain["state"]["combos"][0]
+    check(combo({}) == usual, "an empty fight differs from the default one")
+    check(plain["fight"]["enemy"] == "Pinnacle", f"default enemy: {plain['fight']}")
+    check(combo({"enemy": "Pinnacle"})["ComboIgniteDPS"] == usual["ComboIgniteDPS"], "the default enemy is not the one shown")
+
+    peak = usual["ComboIgniteDPS"]
+    uber, rage, bare, cold = (combo(a) for a in ({"enemy": "Uber"}, {"rage": 0}, {"curses": False}, {"burning": False}))
+    check(abs(uber["ComboIgniteDPS"] / peak - 0.3) < 0.001, "an Uber boss takes 70% less damage")
+    check(rage["ComboIgniteDPS"] < peak and bare["effMult"] < usual["effMult"], "Rage or the curse makes no difference")
+    check(cold["ComboIgniteDPS"] <= peak, "an enemy that does not burn yet takes more damage")
+
+    half = combo({"fragments": 50})
+    check(abs(half["detonatorMergedFireAvg"] / usual["detonatorMergedFireAvg"] - 0.5) < 0.001, "half the fragments are not half the shot")
+    check(half["oilUnscalableFire"] == usual["oilUnscalableFire"], "the oil depends on the fragments")
+    check(half["EffectiveIgniteDuration"] < usual["EffectiveIgniteDuration"], "fewer fragments burn as long")
+    check(usual["ComboIgniteDPSOilUnscaled"] < peak, "the careful reading of the oil is not the lower one")
+
+    shot = next(s for s in plain["state"]["skills"] if s["skillName"] == "Incendiary Shot")["statSets"][0]
+    check(0 < shot["Hideout"]["AverageHit"] < shot["AverageHit"], f"hideout figures: {shot['Hideout']}")
+
+    # A change is compared inside the same fight
+    mutations = {"setRunes": [{"slotName": "Helmet", "runes": ["None"]}]}
+    res = page.post("/api/whatif", {"source": source, "mutations": mutations, "assume": {"rage": 0}})
+    before = inspect({"rage": 0})["state"]["primaryMetric"]["value"]
+    check(abs(res["primaryMetric"]["value"] - res["dPrimaryMetric"] - before) < 1, "the change was compared with another fight")
+
+    for bad in ({"enemy": "Dragon"}, {"enemy": ["Uber"]}, {"rage": -1}, {"rage": "5"}, {"rage": True}, {"fragments": 0}, {"curses": 0}, {"typo": 1}, []):
+        inspect(bad, 400)
+
+
 def main() -> int:
     wanted = sys.argv[1:]
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and (not wanted or any(n.startswith(w) for w in wanted))]

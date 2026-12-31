@@ -9,6 +9,8 @@ let after = null;     // the same build with the changes, or null
 let run = 0;          // only the newest simulation may draw
 let timer = 0;
 let changes = emptyChanges();
+let assume = {};      // the fight as the user set it; what is missing keeps the engine's default
+let relight = 0;      // seconds between two Ignites, 0 when the fire never goes out
 
 function emptyChanges() { return { runes: {}, items: {}, gems: {} }; }
 
@@ -62,6 +64,7 @@ function say(text, isError = false) {
 }
 
 async function load(text) {
+  assume = {}; relight = 0;
   const mine = ++run;
   clearTimeout(timer);
   say("กำลังอ่านบิลด์…");
@@ -79,17 +82,36 @@ async function load(text) {
   }
 }
 
+// The same build and changes in another fight
+async function refight(patch) {
+  const wanted = { ...assume, ...patch };
+  for (const key of Object.keys(wanted)) if (wanted[key] === undefined) delete wanted[key];
+  const mine = ++run;
+  clearTimeout(timer);
+  say("กำลังจำลอง…");
+  try {
+    const data = await ask("/api/build", { source, assume: wanted });
+    if (mine !== run) return;
+    assume = wanted; base = data; after = null;
+    changed();
+  } catch (error) {
+    if (mine !== run) return;
+    say(error.message, true);
+    changed();
+  }
+}
+
 function changed() {
   drawParts();
   drawChanges();
   clearTimeout(timer);
   const mutations = toMutations();
   const mine = ++run;
-  if (!mutations) { after = null; say(""); draw(); return; }
+  if (!mutations) { after = null; if (!$("status").classList.contains("error")) say(""); draw(); return; }
   say("กำลังจำลอง…");
   timer = setTimeout(async () => {
     try {
-      const result = await ask("/api/whatif", { source, mutations });
+      const result = await ask("/api/whatif", { source, mutations, assume });
       if (mine !== run) return;
       if ((result.errors || []).length) {
         throw new Error(`เปลี่ยนแบบนี้ไม่ได้: ${result.errors.map((e) => e.replace(/^Failed to parse item for (.*)$/, (_, slot) => `อ่านข้อความไอเทมที่${slotLabel(slot)}ไม่ออก`)).join(", ")}`);
@@ -205,10 +227,25 @@ function itemTitle(text) {
 }
 const hasTwoSets = () => base.items.some((i) => /Swap$/.test(i.slotName));
 const weaponName = (slot) => { const item = base.items.find((i) => i.slotName === slot); return item ? item.name : ""; };
-const METRICS = { ComboIgniteDPS: "ดาเมจคอมโบ Ignite" };
+// What the main figure is called, and what it counts
+const METRICS = {
+  ComboIgniteDPS: ["Ignite ต่อวินาที", "ดาเมจต่อวินาทีของไฟก้อนเดียวตอนกำลังไหม้ รวมน้ำมันกับกระสุนที่จุดไฟแล้ว ไม่ใช่ค่าเฉลี่ยทั้งไฟต์"],
+  FullDPS: ["DPS รวมทุกสกิล", "รวมทุกสกิลที่ติ๊ก Include in Full DPS ไว้ใน PoB โดยถือว่าใช้ทุกสกิลไปพร้อมกัน"],
+  MinionCombinedDPS: ["DPS มินเนียน", "มินเนียนทุกตัวตีเป้าเดียวกันตลอดเวลา"],
+  WithIgniteDPS: ["DPS รวม Ignite", "ดาเมจจากการตีบวก Ignite โดยใช้สกิลนี้ไม่หยุด"],
+  WithPoisonDPS: ["DPS รวมพิษ", "ดาเมจจากการตีบวกพิษ โดยใช้สกิลนี้ไม่หยุด"],
+  WithBleedDPS: ["DPS รวม Bleed", "ดาเมจจากการตีบวก Bleed โดยใช้สกิลนี้ไม่หยุด"],
+  TotalDotDPS: ["DPS ดาเมจต่อเนื่อง", "ดาเมจต่อเนื่องตอนที่ผลของสกิลยังติดอยู่บนศัตรู"],
+  MergedTotalDPS: ["DPS รวมเศษกระสุน", "ดาเมจจากการตีเมื่อเศษกระสุนรวมเป็นการโดนครั้งเดียว โดยใช้สกิลนี้ไม่หยุด"],
+  CombinedDPS: ["DPS", "ดาเมจจากการตีและผลต่อเนื่องของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด"],
+  TotalDPS: ["DPS จากการตี", "ดาเมจจากการตีของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด"],
+};
+const ENEMIES = { None: "มอนสเตอร์ทั่วไป", Boss: "บอสแมพ", Pinnacle: "บอส Pinnacle", Uber: "บอส Uber" };
+const comboOf = (state) => ((state || {}).combos || [])[0];
+const isCombo = () => (base.state.primaryMetric || {}).name === "ComboIgniteDPS" && Boolean(comboOf(base.state));
 
 /* ---------- drawing ---------- */
-function draw() { drawHead(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
+function draw() { drawHead(); drawFight(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
 
 function drawHead() {
   const c = base.state.character;
@@ -220,7 +257,13 @@ function drawHead() {
     el("div", { className: "name" }, name),
     el("div", { className: "value" }, `${options.signed && value > 0 ? "+" : ""}${num(value, options.digits)}${options.unit || ""}`.replace("-", "−")),
     delta(before, value, options), sub && el("div", { className: "sub" }, sub)));
-  add(METRICS[pm.name] || pm.name || "ดาเมจ", pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, pm.skillName);
+  add((METRICS[pm.name] || [])[0] || pm.name || "ดาเมจ", pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, pm.skillName);
+  if (isCombo()) {
+    const c1 = comboOf(base.state), c2 = comboOf(now) || c1;
+    const average = (c) => c.ComboIgniteDPS * Math.min(1, c.EffectiveIgniteDuration / relight);
+    if (relight) add("เฉลี่ยต่อวินาที", average(c1), average(c2), { percent: true }, `จุดไฟทุก ${num(relight, 1)} วิ ไฟอยู่ได้ ${num(c2.EffectiveIgniteDuration, 1)} วิ`);
+    else add("รวมต่อการจุดไฟหนึ่งครั้ง", c1.TotalDamagePerIgnite, c2.TotalDamagePerIgnite, { percent: true }, `ถ้าไหม้ครบ ${num(c2.EffectiveIgniteDuration, 1)} วิ`);
+  }
   const w1 = base.state.ws1, w2 = base.state.ws2, n1 = now.ws1, n2 = now.ws2, main = two ? [w2, n2] : [w1, n1];
   add("EHP", main[0].TotalEHP, main[1].TotalEHP, { percent: true }, two ? weaponName("Weapon 1 Swap") || "ชุด 2" : "");
   add("Life", main[0].Life, main[1].Life, {});
@@ -231,6 +274,31 @@ function drawHead() {
   } else add("Life regen", w1.LifeRegenRecovery, n1.LifeRegenRecovery, regen, "ต่อวินาที");
   add("Chaos res", main[0].ChaosResist, main[1].ChaosResist, { unit: "%" });
   $("headline").replaceChildren(...figures);
+}
+
+function drawFight() {
+  const fight = base.fight || {}, fields = [], state = base.state;
+  const enemy = el("select", {}, Object.entries(ENEMIES).map(([value, label]) => el("option", { value, selected: value === fight.enemy }, label)));
+  enemy.addEventListener("change", () => refight({ enemy: enemy.value }));
+  fields.push(el("label", {}, "ศัตรู", enemy));
+  const most = Math.max(state.ws1.MaximumRage || 0, state.ws2.MaximumRage || 0);
+  if (most && fight.rage !== undefined) fields.push(numberField("Rage", Math.min(fight.rage, most), 0, most, (rage) => refight({ rage: rage === most ? undefined : rage })));
+  const check = (label, on, change) => {
+    const box = el("input", { type: "checkbox", checked: on });
+    box.addEventListener("change", () => change(box.checked));
+    fields.push(el("label", {}, box, label));
+  };
+  if (state.skills.some((s) => s.isCurse)) check("ศัตรูติดคำสาป", assume.curses !== false, (on) => refight({ curses: on ? undefined : false }));
+  if (fight.burning !== undefined) check("ศัตรูติดไฟอยู่ก่อน", fight.burning, (on) => refight({ burning: on ? undefined : false }));
+  if (state.skills.some((s) => s.statSets.some((x) => x.isMerging))) {
+    fields.push(numberField("เศษกระสุนโดน %", assume.fragments || 100, 10, 100, (value) => refight({ fragments: value === 100 ? undefined : value })));
+  }
+  if (isCombo()) {
+    const every = el("input", { type: "number", min: 0, max: 60, step: 0.5, value: relight || "", placeholder: "–", inputMode: "decimal" });
+    every.addEventListener("change", () => { relight = Math.min(60, Math.max(0, Number(every.value) || 0)); draw(); });
+    fields.push(el("label", {}, "จุดไฟใหม่ทุก (วิ)", every));
+  }
+  $("fight").replaceChildren(el("h2", {}, "สภาพการสู้"), ...fields);
 }
 
 function drawNotes() {
@@ -258,10 +326,16 @@ function drawNotes() {
   }
   const facts = [];
   if (check.compared && !check.different) facts.push(`ค่าทั้ง ${check.compared} ตัวที่ PoB บันทึกมาในโค้ดตรงกับที่คำนวณได้`);
-  if ((base.state.primaryMetric || {}).name === "ComboIgniteDPS") facts.push("ดาเมจคอมโบใช้เทียบว่าเซ็ตไหนแรงกว่า ไม่ใช่ DPS ที่จะเห็นในเกม");
+  const metric = METRICS[(base.state.primaryMetric || {}).name];
+  if (metric) facts.push(`${metric[0]} คือ${metric[1]}`);
+  facts.push(`หักความต้านทานของ${ENEMIES[(base.fight || {}).enemy] || "ศัตรู"} แล้ว แต่ไม่ได้คิดช่วงบอสเป็นอมตะ ช่วงยิงพลาด และเวลาวิ่งหลบ`);
+  if (isCombo()) {
+    const c = comboOf(after ? after.state : base.state);
+    facts.push(`ส่วนของน้ำมันยังไม่แน่นอน เกมเขียนว่า unscalable แต่ไม่บอกว่าไม่คูณกับอะไร ถ้า Ignite Magnitude ไม่คูณส่วนนี้ ดาเมจจะเหลือ ${num(c.ComboIgniteDPSOilUnscaled)}`);
+  }
   const config = (base.profMeta || {}).appliedConfig || {};
-  if (config.multiplierRage) facts.push(`คิดที่ Rage เต็ม และ regen หักเลือดที่สกิลอย่าง Berserk กินแล้ว`);
-  if (config.conditionEnemyIgnited) facts.push("ถือว่าศัตรูติดไฟอยู่ และอยู่ในระยะ Presence");
+  if ((base.fight || {}).rage !== undefined && (base.state.ws1.MaximumRage || base.state.ws2.MaximumRage)) facts.push("Life regen หักเลือดที่สกิลอย่าง Berserk กินตาม Rage ที่ตั้งไว้แล้ว");
+  if (config.conditionEnemyInPresence) facts.push("ถือว่าศัตรูอยู่ในระยะ Presence");
   const locks = Object.entries((base.profMeta || {}).appliedSkillLocks || {}).filter(([, l]) => l.set1 !== l.set2);
   if (locks.length) facts.push(`เปิดเฉพาะชุดอาวุธ: ${locks.map(([name, l]) => `${name} (ชุด ${l.set1 ? 1 : 2})`).join(", ")}`);
   facts.push("ม็อดที่ขีดเส้นประใต้คือม็อดที่ PoB ไม่ได้นับ");
@@ -350,7 +424,7 @@ function skillNumbers(skill, now) {
     dot: (s.Minion || {}).CombinedDPS || s.IgniteDPS || s.TotalDotDPS || 0, area: s.AreaOfEffectRadiusMetres || 0, cooldown: s.Cooldown || 0,
     duration: s.EffectiveIgniteDuration || s.IgniteDuration || 0,
   });
-  const columns = [["ดาเมจต่อครั้ง", "hit", 0, 1], ["DPS", "dps", 0, 1], ["Ignite/DoT/มินเนียน DPS", "dot", 0, 1], ["รัศมี (ม.)", "area", 1, 1], ["คูลดาวน์ (วิ)", "cooldown", 2, -1], ["ติดไฟนาน (วิ)", "duration", 1, 0]];
+  const columns = [["ดาเมจต่อครั้ง", "hit", 0, 1], ["DPS", "dps", 0, 1], ["Ignite/DoT/มินเนียน DPS เฉลี่ย", "dot", 0, 1], ["รัศมี (ม.)", "area", 1, 1], ["คูลดาวน์ (วิ)", "cooldown", 2, -1], ["ติดไฟนาน (วิ)", "duration", 1, 0]];
   const rows = skill.statSets.map((s, i) => [s.label, read(s), read(now.statSets[i] || s)]);
   const used = columns.filter(([, key]) => rows.some(([, b, n]) => b[key] || n[key]));
   if (!used.length) return null;
@@ -358,6 +432,15 @@ function skillNumbers(skill, now) {
     el("thead", {}, el("tr", {}, el("th", {}), used.map(([label]) => el("th", { scope: "col" }, label)))),
     el("tbody", {}, rows.map(([label, b, n]) => el("tr", {}, el("td", {}, label),
       used.map(([, key, digits, better]) => el("td", {}, n[key] ? num(n[key], digits) : "–", delta(b[key], n[key], { digits, better }))))))));
+}
+
+// Figures the player can look up in the game itself; the engine gives them for the imported build only
+function inGameNumbers(skill) {
+  const rows = skill.statSets.filter((s) => s.Hideout).map(({ label, Hideout: h }) => [label,
+    [["ต่อครั้ง", h.AverageHit], ["Ignite ต่อวินาที", h.IgniteDPS], ["ดาเมจต่อเนื่องต่อวินาที", h.DotDPS]].filter(([, value]) => value > 0)]);
+  if (!rows.length || after) return null;
+  return el("div", { className: "ingame" }, "ค่าที่เทียบกับหน้าต่างสกิลในเกมได้ ตอนยืนใน hideout และไม่มี Rage",
+    rows.map(([label, values]) => el("div", {}, `${label}: `, values.flatMap(([name, value], i) => [i ? ", " : "", `${name} `, el("b", {}, num(value))]))));
 }
 
 function numberField(label, value, min, max, onChange) {
@@ -394,7 +477,7 @@ function drawSkills() {
         numberField("เลเวลเจม", edit.level, 1, 40, (level) => setGem(skill, { level })),
         el("label", {}, "ผล corrupt", corrupt),
         numberField("คุณภาพ %", edit.quality, 0, 40, (quality) => setGem(skill, { quality }))),
-      el("div", { className: "supports" }, chips), skillNumbers(skill, now));
+      el("div", { className: "supports" }, chips), skillNumbers(skill, now), inGameNumbers(skill));
   }));
 }
 

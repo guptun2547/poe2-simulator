@@ -295,7 +295,11 @@ elseif cmd == "inspect" then
 	local xml = core.readFile(job.xmlPath)
 	result.initMeta = core.initBuild(xml, job.options)
 	result.profMeta = core.applyProfile(job.options)
+	job.options = job.options or {}
+	job.options.hideoutPanel = true
 	result.state = core.evaluateBuildState(job.options)
+	local input = build.configTab.input
+	result.fight = { enemy = input.enemyIsBoss or "Pinnacle", rage = input.multiplierRage, burning = input.conditionEnemyIgnited }
 
 	local function modLines(item, listName)
 		local out = {}
@@ -683,7 +687,7 @@ elseif cmd == "whatif" then
 		summ.applied = mutLog.applied
 		summ.warnings = mutLog.warnings
 		summ.errors = mutLog.errors
-		if job.fullState then summ.state = { ws1 = st.ws1, ws2 = st.ws2, skills = st.skills, itemWarnings = st.itemWarnings } end
+		if job.fullState then summ.state = { combos = st.combos, ws1 = st.ws1, ws2 = st.ws2, skills = st.skills, itemWarnings = st.itemWarnings } end
 		table.insert(scenarioResults, summ)
 	end
 
