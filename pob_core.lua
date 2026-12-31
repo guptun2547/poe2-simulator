@@ -1395,6 +1395,23 @@ function evalSingleStatSet(gIdx, group, activeGem, ge, ssIdx, ws, suppressNoHitD
 	return resOrErr, nil
 end
 
+-- "Buff Empowers bolts with x% more damage": PoB has no use for this stat. The reload fills every clip whichever set is
+-- in hand, so it counts for any bolt skill (not grenades). It lasts seconds of a long cooldown: only combos count it.
+local EMERGENCY_RELOAD_STAT = "emergency_reload_damage_+%_final"
+local function emergencyReloadPct(env, ge)
+	local types = ge and ge.skillTypes
+	if not types or not types[SkillType.CrossbowSkill] or types[SkillType.Grenade] then return 0 end
+	local best = 0
+	for _, skill in ipairs(env.player.activeSkillList or {}) do
+		local effect = skill.activeEffect
+		if effect.grantedEffect.id == "EmergencyReloadPlayer" then
+			local stats = calcLib.buildSkillInstanceStats(effect, effect.grantedEffect, effect.grantedEffect.statSets[1])
+			best = math.max(best, stats[EMERGENCY_RELOAD_STAT] or 0)
+		end
+	end
+	return best
+end
+
 function M.checkDualSetBreaks(ws1, ws2, baseState)
 	local breaks = {}
 	local baseWs1 = baseState and baseState.ws1
@@ -1517,6 +1534,145 @@ local function initDefenceEnv(groupIdx, ws)
 		table.insert(player.activeSkillList, main)
 	end
 	return env
+end
+
+-- Stats that PoB ignores but the combo calculation in this file uses
+local USED_BY_COMBO = {
+	[EMERGENCY_RELOAD_STAT] = true,
+	["skill_main_hand_total_attack_fire_damage_permyriad_to_add_as_unscalable_damage_to_oil_ground_ignite"] = true,
+	["incendiary_shot_ignite_duration_+%_final_per_shotgun_pellet_hit"] = true,
+}
+
+-- A guess from the words of the line, only used to show the likely important ones first
+local function mayAddDamage(line)
+	local l = line:lower()
+	if l:match("^take ") or l:match("slow magnitude") or l:match("prevented") or l:match("damage taken") or l:match("threshold") then return false end
+	return (l:match("damage") or l:match("critical") or l:match("magnitude") or l:match("attack speed") or l:match("cast speed")
+		or l:match("additional projectile") or l:match("extra projectile") or l:match("double projectiles") or l:match("penetrat")
+		or l:match("ignite duration") or l:match("^intimidate")) ~= nil
+end
+
+-- What the build has but the figures leave out: lines PoB cannot read, and lines whose condition is not met.
+-- PoB does not say which lines it reads and then never uses, so this list can be too short.
+function M.uncounted(state)
+	local unread, conditional, seen = {}, {}, {}
+	local combo = state.combos and state.combos[1]
+	local function add(list, kind, source, line)
+		local text = M.stripColors(line):gsub("%s*\n%s*", " "):gsub("%s*%(Not supported in PoB yet%)", "")
+		if text:match("^Used when") then return end -- when a charm goes off, not what it does
+		local key = kind .. source .. text
+		if #text == 0 or seen[key] then return end
+		seen[key] = true
+		table.insert(list, { kind = kind, source = source, text = text, damage = mayAddDamage(text) })
+	end
+
+	local envs = {}
+	local function addEnv(gIdx, ws)
+		if not gIdx or not build.skillsTab.socketGroupList[gIdx] then return end
+		local env = initDefenceEnv(gIdx, ws)
+		getCalcs().perform(env, true)
+		table.insert(envs, { env = env, ws = ws })
+	end
+	if combo then
+		addEnv(combo.setupGroupIndex, combo.setupWS)
+		addEnv(combo.detonatorGroupIndex, combo.detonatorWS)
+	else
+		local pm = state.primaryMetric or {}
+		for _, s in ipairs(state.skills or {}) do
+			if s.groupIndex == (pm.groupIndex or state.bestSkillGroupIndex) then addEnv(s.groupIndex, s.ws) end
+		end
+	end
+
+	-- "If you've Killed Recently" and the like: false for every skill that makes the main figure
+	local function conditionOff(modList, ws)
+		local tried, met = false, false
+		for _, e in ipairs(envs) do
+			if not ws or ws == 0 or ws == e.ws then
+				local cfg, off = e.env.player.mainSkill.skillCfg, false
+				for _, mod in ipairs(modList) do
+					for _, tag in ipairs(mod) do
+						if (tag.type == "Condition" or tag.type == "ActorCondition") and tag.var and not tag.neg and not tag.var:find("{", 1, true)
+							and (tag.type == "Condition" or tag.actor == "enemy") then
+							local db = tag.type == "ActorCondition" and e.env.enemyDB or e.env.player.mainSkill.skillModList
+							if not db:GetCondition(tag.var, cfg) then off = true end
+						end
+					end
+				end
+				tried = true
+				if not off then met = true end
+			end
+		end
+		return tried and not met
+	end
+
+	for _, node in pairs(build.spec.allocNodes or {}) do
+		local kind = node.isQuestReward and "quest" or node.ascendancyName and "ascendancy" or "passive"
+		for i, line in ipairs(node.sd or {}) do
+			local m = node.mods and node.mods[i]
+			if m and not m.combined then
+				if not m.list or m.extra then add(unread, kind, node.dn, line)
+				elseif conditionOff(m.list, node.allocMode) then add(conditional, kind, node.dn, line) end
+			end
+		end
+	end
+
+	for _, entry in ipairs(M.collectEquippedSlots()) do
+		local item = entry.item
+		local ws = entry.slotName:match("^Weapon %d Swap$") and 2 or entry.slotName:match("^Weapon %d$") and 1 or nil
+		for _, listName in ipairs({ "enchantModLines", "implicitModLines", "explicitModLines", "runeModLines" }) do
+			for _, ml in ipairs(item[listName] or {}) do
+				if item:CheckModLineVariant(ml) then
+					local ok, shown = pcall(itemLib.formatModLine, ml)
+					local line, source = (ok and shown) or ml.line or "", item.title or item.name or item.baseName
+					if ml.extra or #(ml.modList or {}) == 0 then
+						-- getDoubleMergingChanceForWs reads this one
+						if not line:find("double Projectiles of Merging Skills", 1, true) then add(unread, "item", source, line) end
+					elseif conditionOff(ml.modList, ws) then add(conditional, "item", source, line) end
+				end
+			end
+		end
+	end
+
+	local heat = false
+	for _, e in ipairs(envs) do
+		for _, skill in ipairs(e.env.player.activeSkillList or {}) do
+			for _, ss in ipairs(skill.activeEffect.grantedEffect.statSets or {}) do
+				if findInArray(ss.stats or {}, "maximum_number_of_crossbow_heat_stacks") then heat = true end
+			end
+		end
+	end
+	for _, e in ipairs(envs) do
+		for _, skill in ipairs(e.env.player.activeSkillList or {}) do
+			-- "Load X" is the ammunition half of the crossbow skill X and repeats its supports
+			local skillName = skill.activeEffect.grantedEffect.name:gsub("^Load ", "")
+			for _, effect in ipairs(skill.effectList or {}) do
+				local ge = effect.grantedEffect
+				local source = ge == skill.activeEffect.grantedEffect and skillName or (skillName .. " + " .. ge.name)
+				for _, ss in ipairs(ge.statSets or {}) do
+					local instance = { level = effect.level or 1, quality = effect.quality or 0, actorLevel = effect.actorLevel }
+					local okStats, stats = pcall(calcLib.buildSkillInstanceStats, instance, ge, ss)
+					local okLines, lines, statOf = pcall(build.data.describeStats, okStats and stats or {}, ss.statDescriptionScope, true)
+					for _, line in ipairs(okLines and lines or {}) do
+						local stat = statOf[line]
+						if stat and not ss.statMap[stat] and not (combo and USED_BY_COMBO[stat]) then
+							-- Heat comes only from certain skills: without one this is no loss
+							if stat:find("if_heat_is_consumed", 1, true) and not heat then add(conditional, "gem", source, line)
+							else add(unread, "gem", source, line) end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local function byImportance(a, b)
+		if a.damage ~= b.damage then return a.damage end
+		if a.source ~= b.source then return a.source < b.source end
+		return a.text < b.text
+	end
+	table.sort(unread, byImportance)
+	table.sort(conditional, byImportance)
+	return { unread = unread, conditional = conditional }
 end
 
 -- True for bonus passives granted outside the tree (quest rewards, anoints): no edges, no points, not refundable.
@@ -1760,7 +1916,8 @@ function M.evaluateBuildState(options)
 									local burn = computeBurnFactor(sEnv, skillName)
 									local magEffect, effectMod, rateMod, effMult = burn.magEffect, burn.effectMod, burn.rateMod, burn.effMult
 									local activeBurnFactor = burn.active
-									local singleFire = out.FireStoredCombinedAvg or 0
+									local reloadPct = emergencyReloadPct(sEnv, ge)
+									local singleFire = (out.FireStoredCombinedAvg or 0) * (1 + reloadPct / 100)
 									local mergedFireExp = isMerging and (singleFire * mergedExpected) or singleFire
 									local mergedFireMin = isMerging and (singleFire * mergedMin) or singleFire
 									local mergedFireMax = isMerging and (singleFire * mergedMax) or singleFire
@@ -1781,6 +1938,7 @@ function M.evaluateBuildState(options)
 										mergedExpected = mergedExpected,
 										mergedMax = mergedMax,
 										singleFire = singleFire,
+										reloadPct = reloadPct,
 										detFireExpected = mergedFireExp,
 										detFireMin = mergedFireMin,
 										detFireMax = mergedFireMax,
@@ -1890,6 +2048,10 @@ function M.evaluateBuildState(options)
 				ComboIgniteDPS = M.roundNum(comboExp, 1),
 				ComboIgniteDPSNoDouble = M.roundNum(comboMin, 1),
 				ComboIgniteDPSDoubled = M.roundNum(comboMax, 1),
+				-- detonatorMergedFireAvg and every figure of the combo include Emergency Reload; this is without it
+				emergencyReloadPct = bestDet.reloadPct,
+				ComboIgniteDPSNoReload = M.roundNum(math.min(
+					(setup.unscalableFireAdded + bestDet.detFireExpected / (1 + bestDet.reloadPct / 100)) * bestDet.activeBurnFactor, dotCap), 1),
 				-- The game text calls the oil's part "unscalable" and no source says what that excludes: this is the
 				-- result if Ignite magnitude does not multiply it (ComboIgniteDPS assumes that it does)
 				ComboIgniteDPSOilUnscaled = M.roundNum(math.min(
@@ -2150,7 +2312,7 @@ function M.createFastMetricEvaluator(baseState, opts)
 		end
 
 		local sCalc, sBase = buildCalcForTarget(sIdx, sSsIdx, sWs, true)
-		local dCalc, dBase = buildCalcForTarget(dIdx, 1, dWs, false)
+		local dCalc, dBase, dGe = buildCalcForTarget(dIdx, 1, dWs, false)
 		-- The calculator only returns the output table: remember which env produced it to read its modifiers
 		local calcs = getCalcs()
 		local origPerform = calcs.perform
@@ -2179,11 +2341,12 @@ function M.createFastMetricEvaluator(baseState, opts)
 			local dProj = dOut.ProjectileCount or 1
 			local dMerged = dIsMerging and (dFire * mergedFragments(dProj, dDmChance)) or dFire
 
-			local factor = baseFactor
+			local factor, reloadPct = baseFactor, cb.emergencyReloadPct or 0
 			if targetScope ~= "setup" and lastEnv and lastEnv.player.output == dOut then
 				factor = computeBurnFactor(lastEnv, cb.detonatorSkill).active
+				reloadPct = emergencyReloadPct(lastEnv, dGe)
 			end
-			local val = (oilFire + dMerged) * factor
+			local val = (oilFire + dMerged * (1 + reloadPct / 100)) * factor
 			local minEHP = math.min(sOut.TotalEHP or dOut.TotalEHP or 0, dOut.TotalEHP or sOut.TotalEHP or 0)
 			return val, minEHP, dOut
 		end

@@ -298,6 +298,7 @@ elseif cmd == "inspect" then
 	job.options = job.options or {}
 	job.options.hideoutPanel = true
 	result.state = core.evaluateBuildState(job.options)
+	result.uncounted = core.uncounted(result.state)
 
 	local function modLines(item, listName)
 		local out = {}

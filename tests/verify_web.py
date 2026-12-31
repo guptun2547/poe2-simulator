@@ -184,6 +184,39 @@ def test_5_same_target_for_every_build() -> None:
     check(mean < shot["AverageHit"], "the hideout hit counts Rage or an enemy")
 
 
+def test_6_reload_bonus_and_uncounted_list() -> None:
+    page, source = Page(), BUILD9.read_text(encoding="utf-8")
+    gem = re.search(r'<Gem [^>]*nameSpec="Emergency Reload"[^>]*/>', source)
+    check(gem is not None, "the fixture has no Emergency Reload")
+    without = source.replace(gem.group(0), gem.group(0).replace('enabled="true"', 'enabled="false"'), 1)
+    rapid = gem.group(0).replace("SkillGemEmergencyReload", "SkillGemRapidShot").replace("EmergencyReloadPlayer", "RapidShotAmmoPlayer")
+    rapid = rapid.replace('variantId="EmergencyReload"', 'variantId="RapidShot"').replace("Emergency Reload", "Rapid Shot")
+    with ThreadPoolExecutor(3) as pool:
+        plain, off, heated = pool.map(lambda text: page.post("/api/build", {"source": text}), (source, without, source.replace(gem.group(0), rapid, 1)))
+
+    combo, bare = plain["state"]["combos"][0], off["state"]["combos"][0]
+    bonus = combo["emergencyReloadPct"]
+    check(20 <= bonus <= 31, f"Emergency Reload level 15 gives {bonus}%")
+    check(bare["emergencyReloadPct"] == 0 and bare["ComboIgniteDPS"] == bare["ComboIgniteDPSNoReload"], "a disabled gem still gives its bonus")
+    check(abs(combo["ComboIgniteDPSNoReload"] / bare["ComboIgniteDPS"] - 1) < 1e-6, "the figure without the reload is not the build without the gem")
+    check(abs(combo["detonatorMergedFireAvg"] / bare["detonatorMergedFireAvg"] - 1 - bonus / 100) < 1e-4, "the bonus is not on the bolts")
+    check(combo["oilUnscalableFire"] == bare["oilUnscalableFire"], "the bonus reached the oil, which is a grenade")
+    check(plain["state"]["primaryMetric"]["value"] == combo["ComboIgniteDPS"], "the main figure leaves the bonus out")
+
+    def lines(build: dict[str, Any], group: str) -> list[str]:
+        return [row["text"] for row in build["uncounted"][group]]
+
+    unread = lines(plain, "unread")
+    check(any("Explosive Fervour" in t for t in unread) and any("Rage when your Hit Ignites" in t for t in unread), f"item or passive missing: {unread}")
+    for counted in ("Empowers bolts", "unscalable Damage", "more Ignite duration for each Fragment", "double Projectiles of Merging", "Not supported"):
+        check(not any(counted in t for t in unread), f"listed although it counts: {counted}")
+    keys = [tuple(row.values()) for group in plain["uncounted"].values() for row in group]
+    check(len(keys) == len(set(keys)), "a line is listed twice")
+    heat = "100% more Ignite Magnitude"
+    check(any(heat in t for t in lines(plain, "conditional")) and not any(heat in t for t in unread), "Heat without a source of Heat")
+    check(any(heat in t for t in lines(heated, "unread")), "Heat is not counted, and Rapid Shot does not make the page say so")
+
+
 def main() -> int:
     wanted = sys.argv[1:]
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and (not wanted or any(n.startswith(w) for w in wanted))]

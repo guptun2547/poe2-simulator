@@ -193,6 +193,7 @@ def print_summary(data: dict[str, Any]) -> None:
             f"Doubled `{fmt_num(cb.get('ComboIgniteDPSDoubled'))}` | Dur `{cb.get('EffectiveIgniteDuration')}s` | "
             f"TotalIgnite `{fmt_num(cb.get('TotalDamagePerIgnite'), 0)}` | Share `{cb.get('setupSharePct')}%/{cb.get('detonatorSharePct')}%` "
             f"(Mag `{cb.get('IgniteMagnitudeEffect')}x`, Rate `{cb.get('rateMod')}x`, EffMult `{cb.get('effMult')}x`)"
+            + (f" | includes Emergency Reload +{cb['emergencyReloadPct']}%, without it `{fmt_num(cb.get('ComboIgniteDPSNoReload'))}`" if cb.get("emergencyReloadPct") else "")
         )
 
     print("")

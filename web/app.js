@@ -283,6 +283,8 @@ function drawNotes() {
     notes.push(el("details", { className: "note" }, el("summary", {}, `เลขของบิลด์นี้อาจคลาดเคลื่อน เพราะ ${check.different} จาก ${check.compared} ค่าไม่ตรงกับที่ PoB บันทึกไว้`), el("p", {}, `PoB → หน้านี้: ${list}`)));
   }
   if (notes.length) notes.unshift(el("h2", {}, "ควรตรวจก่อนเชื่อตัวเลข"));
+  const missing = drawUncounted();
+  if (missing) notes.push(missing);
   const facts = [];
   if (check.compared && !check.different) facts.push(`ค่าทั้ง ${check.compared} ตัวที่ PoB บันทึกมาในโค้ดตรงกับที่คำนวณได้`);
   const metric = METRICS[(base.state.primaryMetric || {}).name];
@@ -296,6 +298,11 @@ function drawNotes() {
     const c = comboOf(after ? after.state : base.state);
     facts.push(`ส่วนของน้ำมันยังไม่แน่นอน เกมเขียนว่า unscalable แต่ไม่บอกว่าไม่คูณกับอะไร ถ้า Ignite Magnitude ไม่คูณส่วนนี้ ดาเมจจะเหลือ ${num(c.ComboIgniteDPSOilUnscaled)}`);
   }
+  if (isCombo() && comboOf(base.state).emergencyReloadPct) {
+    const c = comboOf(after ? after.state : base.state), reload = base.state.skills.find((x) => x.skillName === "Emergency Reload");
+    const wait = reload && reload.statSets[0] && reload.statSets[0].Cooldown;
+    facts.push(`ตัวเลขหลักรวมโบนัสกระสุน ${num(c.emergencyReloadPct)}% ของ Emergency Reload แล้ว ซึ่งกดได้${wait ? `ทุก ${num(wait, 1)} วิ` : "เป็นช่วง ๆ"} ครั้งที่ไม่ได้กด ดาเมจจะเหลือ ${num(c.ComboIgniteDPSNoReload)}`);
+  }
   const config = (base.profMeta || {}).appliedConfig || {};
   if (base.state.ws1.MaximumRage || base.state.ws2.MaximumRage) facts.push("Life regen หักเลือดที่สกิลอย่าง Berserk กินตอน Rage เต็มแล้ว");
   if (config.conditionEnemyInPresence) facts.push("ถือว่าศัตรูอยู่ในระยะ Presence");
@@ -303,9 +310,26 @@ function drawNotes() {
   if (locks.length) facts.push(`เปิดเฉพาะชุดอาวุธ: ${locks.map(([name, l]) => `${name} (ชุด ${l.set1 ? 1 : 2})`).join(", ")}`);
   facts.push("ม็อดที่ขีดเส้นประใต้คือม็อดที่ PoB ไม่ได้นับ");
   if (base.state.skills.some((s) => s.statSets.some((x) => x.doubleMergingChance > 0))) facts.push("ยกเว้นโอกาส double ของสกิล Merging ซึ่งคิดรวมในดาเมจคอมโบแล้ว");
-  const wasOpen = $("notes").querySelector("details.about")?.open || false;
-  notes.push(el("details", { className: "about", open: wasOpen }, el("summary", {}, "ตัวเลขนี้คิดจากอะไร"), el("ul", {}, facts.map((t) => el("li", {}, t)))));
+  const wasOpen = $("notes").querySelector("details.basis")?.open || false;
+  notes.push(el("details", { className: "about basis", open: wasOpen }, el("summary", {}, "ตัวเลขนี้คิดจากอะไร"), el("ul", {}, facts.map((t) => el("li", {}, t)))));
   $("notes").replaceChildren(...notes);
+}
+
+const KINDS = { passive: "Passive", ascendancy: "Ascendancy", quest: "รางวัล act", item: "ไอเทม", gem: "เจม" };
+// Everything the build has that the figures leave out, the lines that may matter for damage first
+function drawUncounted() {
+  const { unread = [], conditional = [] } = base.uncounted || {};
+  if (!unread.length && !conditional.length) return null;
+  const strong = unread.filter((x) => x.damage), rest = unread.filter((x) => !x.damage);
+  const group = (title, list) => list.length ? [el("h3", {}, `${title} (${list.length})`), el("ul", {}, list.map((x) => el("li", {},
+    el("span", { className: "from" }, `${KINDS[x.kind] || x.kind}: ${x.source}`), " ", x.text)))] : [];
+  const wasOpen = $("notes").querySelector("details.missing")?.open || false;
+  return el("details", { className: "about missing", open: wasOpen },
+    el("summary", {}, `ส่วนที่ไม่ได้นับ ${unread.length + conditional.length} รายการ${strong.length ? ` อาจกระทบดาเมจ ${strong.length}` : ""}`),
+    group("อาจกระทบดาเมจ แต่ PoB อ่านไม่ออก", strong),
+    group("ยังไม่เข้าเงื่อนไข จึงไม่ถูกนับ", conditional),
+    group("เรื่องอื่นที่ PoB อ่านไม่ออก", rest),
+    el("p", {}, "รายการนี้มาจากบิลด์ที่นำเข้า ยังไม่รวมสิ่งที่กำลังลองเปลี่ยน และแยกกลุ่มจากคำในข้อความ จึงอาจมีตกหล่น"));
 }
 
 function drawChanges() {
