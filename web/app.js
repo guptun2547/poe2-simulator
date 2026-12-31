@@ -594,14 +594,14 @@ function openPaste(slot) {
 }
 
 /* ---------- start ---------- */
-// index.html holds the English text and its Thai version in data-th, data-th-placeholder and data-th-aria-label
+// index.html holds the English text and its Thai version in data-th, data-th-placeholder, data-th-aria-label and data-th-title
 function applyLanguage() {
   document.documentElement.lang = lang;
   for (const node of document.querySelectorAll("[data-th]")) {
     node.dataset.en = node.dataset.en || node.textContent;
     node.textContent = node.dataset[lang];
   }
-  for (const [name, key] of [["placeholder", "Placeholder"], ["aria-label", "AriaLabel"]]) {
+  for (const [name, key] of [["placeholder", "Placeholder"], ["aria-label", "AriaLabel"], ["title", "Title"]]) {
     for (const node of document.querySelectorAll(`[data-th-${name}]`)) {
       node.dataset[`en${key}`] = node.dataset[`en${key}`] || node.getAttribute(name);
       node.setAttribute(name, node.dataset[`${lang}${key}`]);

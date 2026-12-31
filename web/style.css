@@ -36,6 +36,8 @@ button { cursor: pointer; }
 .langs button { border: 0; border-radius: 6px; padding: 4px 10px; background: transparent; color: var(--soft); }
 .langs button:hover { color: var(--text); }
 .langs button[aria-pressed="true"] { background: var(--accent-bg); color: var(--text); font-weight: 600; }
+.source { align-self: center; display: flex; padding: 4px; border-radius: 6px; color: var(--soft); }
+.source:hover { color: var(--text); }
 main { max-width: 1440px; margin: 0 auto; padding: 24px; }
 
 .primary { border: 0; border-radius: 6px; padding: 9px 22px; background: var(--accent); color: var(--on-accent); font-weight: 700; }
@@ -83,7 +85,8 @@ textarea {
 .notes .about ul { margin: 6px 0 0; padding-left: 20px; }
 
 .columns { display: grid; grid-template-columns: minmax(380px, 5fr) 7fr; gap: 24px; margin-top: 20px; align-items: start; }
-.stats { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }
+/* the scrollbar may lie on top of the content, so it gets its own strip */
+.stats { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; padding-right: 20px; }
 .changes { background: var(--accent-bg); border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; font-size: 14px; }
 .changes-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .changes h2 { font-size: 15px; }
@@ -154,7 +157,7 @@ dialog::backdrop { background: rgb(0 0 0 / .5); }
 
 @media (max-width: 1000px) {
   .columns { grid-template-columns: minmax(0, 1fr); }
-  .stats { position: static; max-height: none; }
+  .stats { position: static; max-height: none; padding-right: 0; }
 }
 @media (max-width: 560px) {
   main { padding: 16px; }
