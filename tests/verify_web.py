@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import re
 import sys
 import threading
 import time
@@ -62,7 +63,7 @@ def test_1_same_numbers_as_cli() -> None:
     page, xml = Page(), BUILD9.read_text(encoding="utf-8")
     source = pob_code(xml)
     got = page.post("/api/build", {"source": source})
-    want = run_pob_sim({"command": "summary", "xmlPath": str(BUILD9), "options": {"profile": "auto"}})
+    want = run_pob_sim({"command": "summary", "xmlPath": str(BUILD9), "options": {"profile": "auto", "target": "neutral"}})
     for part in ("ws1", "ws2", "primaryMetric", "hazards", "breaks"):
         check(got["state"][part] == want["state"][part], f"{part} differs from the summary command")
 
@@ -78,7 +79,7 @@ def test_1_same_numbers_as_cli() -> None:
     runes = [*helmet["runes"][:-1], "Greater Rebirth Rune"]
     mutations = {"setRunes": [{"slotName": "Helmet", "runes": runes}]}
     web = page.post("/api/whatif", {"source": source, "mutations": mutations})
-    job = {"command": "whatif", "xmlPath": str(BUILD9), "options": {"profile": "auto"}, "scenarios": [{"name": "x", "mutations": mutations}]}
+    job = {"command": "whatif", "xmlPath": str(BUILD9), "options": {"profile": "auto", "target": "neutral"}, "scenarios": [{"name": "x", "mutations": mutations}]}
     cli = run_pob_sim(job)["scenarios"][0]
     for key in ("ws1Regen", "ws2Regen", "ws2EHP", "ws2Life", "primaryMetric"):
         check(web[key] == cli[key], f"{key}: page {web[key]}, command {cli[key]}")
@@ -152,12 +153,23 @@ def test_5_fight_assumptions() -> None:
     plain = page.post("/api/build", {"source": source})
     usual = plain["state"]["combos"][0]
     check(combo({}) == usual, "an empty fight differs from the default one")
-    check(plain["fight"]["enemy"] == "Pinnacle", f"default enemy: {plain['fight']}")
-    check(combo({"enemy": "Pinnacle"})["ComboIgniteDPS"] == usual["ComboIgniteDPS"], "the default enemy is not the one shown")
+    check(plain["fight"]["enemy"] == "Neutral", f"default enemy: {plain['fight']}")
+    pinnacle = combo({"enemy": "Pinnacle"})
+    check(abs(usual["effMult"] - pinnacle["effMult"] - 0.5) < 0.001, "the neutral target still resists")
+    check(usual["setupFireAvg"] == pinnacle["setupFireAvg"], "the neutral target changes the build's own damage")
+
+    # The same build must score the same whatever enemy its owner had set in PoB
+    owner = '<Input name="enemyIsBoss" string="Uber"/><Input name="enemyFireResist" number="75"/><Input name="multiplierRage" number="3"/>'
+    config = re.search(r"<ConfigSet [^>]*?/?>", source)
+    check(config is not None, "the fixture has no ConfigSet")
+    tag = config.group(0)
+    body = tag[:-2] + f">{owner}</ConfigSet>" if tag.endswith("/>") else tag + owner
+    edited = page.post("/api/build", {"source": source.replace(tag, body, 1)})
+    check(edited["state"]["primaryMetric"] == plain["state"]["primaryMetric"], f"exported enemy settings leaked: {edited['state']['primaryMetric']}")
 
     peak = usual["ComboIgniteDPS"]
     uber, rage, bare, cold = (combo(a) for a in ({"enemy": "Uber"}, {"rage": 0}, {"curses": False}, {"burning": False}))
-    check(abs(uber["ComboIgniteDPS"] / peak - 0.3) < 0.001, "an Uber boss takes 70% less damage")
+    check(abs(uber["ComboIgniteDPS"] / pinnacle["ComboIgniteDPS"] - 0.3) < 0.001, "an Uber boss takes 70% less damage")
     check(rage["ComboIgniteDPS"] < peak and bare["effMult"] < usual["effMult"], "Rage or the curse makes no difference")
     check(cold["ComboIgniteDPS"] <= peak, "an enemy that does not burn yet takes more damage")
 

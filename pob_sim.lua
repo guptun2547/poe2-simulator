@@ -299,7 +299,7 @@ elseif cmd == "inspect" then
 	job.options.hideoutPanel = true
 	result.state = core.evaluateBuildState(job.options)
 	local input = build.configTab.input
-	result.fight = { enemy = input.enemyIsBoss or "Pinnacle", rage = input.multiplierRage, burning = input.conditionEnemyIgnited }
+	result.fight = { enemy = result.profMeta.target == "neutral" and "Neutral" or input.enemyIsBoss or "Pinnacle", rage = input.multiplierRage, burning = input.conditionEnemyIgnited }
 
 	local function modLines(item, listName)
 		local out = {}

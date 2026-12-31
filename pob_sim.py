@@ -412,6 +412,7 @@ def print_tree(data: dict[str, Any]) -> None:
 def add_common_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--profile", default="auto", choices=["auto", "raw", "gemling_oil_ignite"], help="Profile preset (default: auto)")
     p.add_argument("--spec-index", type=int, default=None, help="Override Tree activeSpec index")
+    p.add_argument("--target", default="boss", choices=["boss", "neutral"], help="neutral: no enemy resistance, armour or evasion, the same for every build (what the web page shows)")
     p.add_argument("--metric", default=None, help="Override primary metric (e.g. ComboIgniteDPS, CombinedDPS, TotalDPS)")
     p.add_argument("--json", action="store_true", help="Output raw JSON instead of compact summary")
 
@@ -465,6 +466,7 @@ def main() -> int:
         "profile": args.profile,
         "specIndex": args.spec_index,
         "metric": args.metric,
+        "target": args.target,
     }
 
     with tempfile.TemporaryDirectory(prefix="pob2xml_") as tmp:

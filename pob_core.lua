@@ -389,6 +389,34 @@ local function detectBuildTraits()
 	return { hasRage = hasRage, hasPresence = hasPresence }
 end
 
+-- options.target = "neutral": the same target for every build, so that builds and archetypes can be compared.
+-- It counts as a boss (EHP and "against Unique enemies" stay as they are) but has nothing that lowers damage.
+local NEUTRAL_TARGET = {
+	enemyIsBoss = "Pinnacle", enemyLevel = 82, enemyArmour = 0, enemyEvasion = 0, enemyBlockChance = 0, enemyPhysicalReduction = 0,
+	enemyFireResist = 0, enemyColdResist = 0, enemyLightningResist = 0, enemyChaosResist = 0,
+	multiplierRage = 100, conditionEnemyInPresence = true,
+}
+
+-- Conditions the player ticked in PoB before exporting: they still count, so a comparison has to mention them
+local function exportedConditions(input)
+	local labels, defaults, found = {}, {}, {}
+	for _, opt in ipairs(LoadModule("Modules/ConfigOptions")) do
+		if opt.var and opt.label then
+			defaults[opt.var] = opt.defaultState
+			labels[opt.var] = StripEscapes(opt.label):gsub("[:?]%s*$", "")
+		end
+	end
+	for var, value in pairs(input) do
+		local counts = value == true or (type(value) == "number" and value ~= 0)
+		if counts and labels[var] and value ~= defaults[var] and NEUTRAL_TARGET[var] == nil and var ~= "conditionEnemyIgnited"
+			and (var:match("^condition") or var:match("^multiplier") or var:match("^use") or var:match("^override") or var:match("^buff")) then
+			table.insert(found, value == true and labels[var] or (labels[var] .. " " .. value))
+		end
+	end
+	table.sort(found)
+	return found
+end
+
 function M.applyProfile(options)
 	options = options or {}
 	fragmentsHit = math.min(math.max(tonumber(options.fragmentsHitPct) or 100, 1), 100) / 100
@@ -407,6 +435,19 @@ function M.applyProfile(options)
 		appliedConfig = {},
 		appliedSkillLocks = {},
 	}
+
+	do
+		local input = build.configTab.configSets[build.configTab.activeConfigSetId].input
+		meta.exportedConditions = exportedConditions(input)
+		if options.target == "neutral" then
+			for k, v in pairs(NEUTRAL_TARGET) do
+				input[k] = v
+				meta.appliedConfig[k] = v
+			end
+			input.conditionEnemyIgnited = nil -- decided below by what the build can do
+			meta.target = "neutral"
+		end
+	end
 
 	if profileMode ~= "raw" then
 		local useGemlingPreset = false

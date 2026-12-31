@@ -240,7 +240,7 @@ const METRICS = {
   CombinedDPS: ["DPS", "ดาเมจจากการตีและผลต่อเนื่องของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด"],
   TotalDPS: ["DPS จากการตี", "ดาเมจจากการตีของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด"],
 };
-const ENEMIES = { None: "มอนสเตอร์ทั่วไป", Boss: "บอสแมพ", Pinnacle: "บอส Pinnacle", Uber: "บอส Uber" };
+const ENEMIES = { Neutral: "ไม่หักค่าศัตรู (ใช้เทียบบิลด์)", None: "มอนสเตอร์ทั่วไป", Boss: "บอสแมพ", Pinnacle: "บอส Pinnacle", Uber: "บอส Uber" };
 const comboOf = (state) => ((state || {}).combos || [])[0];
 const isCombo = () => (base.state.primaryMetric || {}).name === "ComboIgniteDPS" && Boolean(comboOf(base.state));
 
@@ -279,7 +279,7 @@ function drawHead() {
 function drawFight() {
   const fight = base.fight || {}, fields = [], state = base.state;
   const enemy = el("select", {}, Object.entries(ENEMIES).map(([value, label]) => el("option", { value, selected: value === fight.enemy }, label)));
-  enemy.addEventListener("change", () => refight({ enemy: enemy.value }));
+  enemy.addEventListener("change", () => refight({ enemy: enemy.value === "Neutral" ? undefined : enemy.value }));
   fields.push(el("label", {}, "ศัตรู", enemy));
   const most = Math.max(state.ws1.MaximumRage || 0, state.ws2.MaximumRage || 0);
   if (most && fight.rage !== undefined) fields.push(numberField("Rage", Math.min(fight.rage, most), 0, most, (rage) => refight({ rage: rage === most ? undefined : rage })));
@@ -328,7 +328,10 @@ function drawNotes() {
   if (check.compared && !check.different) facts.push(`ค่าทั้ง ${check.compared} ตัวที่ PoB บันทึกมาในโค้ดตรงกับที่คำนวณได้`);
   const metric = METRICS[(base.state.primaryMetric || {}).name];
   if (metric) facts.push(`${metric[0]} คือ${metric[1]}`);
-  facts.push(`หักความต้านทานของ${ENEMIES[(base.fight || {}).enemy] || "ศัตรู"} แล้ว แต่ไม่ได้คิดช่วงบอสเป็นอมตะ ช่วงยิงพลาด และเวลาวิ่งหลบ`);
+  if ((base.fight || {}).enemy === "Neutral") facts.push("ทุกบิลด์เจอเป้าเดียวกันที่ไม่มีความต้านทาน เกราะ หรือการหลบ และเปิดทุกอย่างของบิลด์เต็มที่ จึงใช้เทียบคร่าว ๆ ข้ามบิลด์ได้");
+  else facts.push(`หักความต้านทานของ${ENEMIES[(base.fight || {}).enemy] || "ศัตรู"} แล้ว`);
+  const ticked = (base.profMeta || {}).exportedConditions || [];
+  if (ticked.length) facts.push(`เงื่อนไขที่ติ๊กมาจาก PoB และยังมีผล: ${ticked.join(", ")}`);
   if (isCombo()) {
     const c = comboOf(after ? after.state : base.state);
     facts.push(`ส่วนของน้ำมันยังไม่แน่นอน เกมเขียนว่า unscalable แต่ไม่บอกว่าไม่คูณกับอะไร ถ้า Ignite Magnitude ไม่คูณส่วนนี้ ดาเมจจะเหลือ ${num(c.ComboIgniteDPSOilUnscaled)}`);

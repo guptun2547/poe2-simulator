@@ -28,7 +28,7 @@ PAGES = {
 }
 MAX_BODY = 4 * 1024 * 1024
 ALLOWED_MUTATIONS = {"setRunes", "setGems", "replaceItems"}
-ENEMIES = {"None", "Boss", "Pinnacle", "Uber"}
+ENEMIES = {"Neutral", "None", "Boss", "Pinnacle", "Uber"}
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 
 
@@ -73,8 +73,8 @@ def check_mutations(mutations: Any) -> dict[str, Any]:
 
 
 def engine_options(assume: Any) -> dict[str, Any]:
-    """The fight the page assumes, as engine options. An assumption left out keeps the engine's own default."""
-    options: dict[str, Any] = {"profile": "auto"}
+    """The fight the page assumes, as engine options. Without a chosen enemy every build meets the same neutral target."""
+    options: dict[str, Any] = {"profile": "auto", "target": "neutral"}
     if assume is None:
         return options
     if not isinstance(assume, dict) or set(assume) - {"enemy", "rage", "curses", "burning", "fragments"}:
@@ -93,7 +93,9 @@ def engine_options(assume: Any) -> dict[str, Any]:
     if enemy is not None:
         if not isinstance(enemy, str) or enemy not in ENEMIES:
             raise RequestError("ไม่รู้จักศัตรูแบบนี้")
-        config["enemyIsBoss"] = enemy
+        if enemy != "Neutral":
+            options["target"] = "boss"
+            config["enemyIsBoss"] = enemy
     if rage is not None:
         config["multiplierRage"] = rage
     if assume.get("burning") is False:
