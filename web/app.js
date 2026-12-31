@@ -247,6 +247,13 @@ const isCombo = () => (base.state.primaryMetric || {}).name === "ComboIgniteDPS"
 /* ---------- drawing ---------- */
 function draw() { drawHead(); drawFight(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
 
+// "Snipe: Icy Blast": a skill can have several parts and the figure counts only one of them
+function mainSource(pm) {
+  const skill = pm.statSetIndex && skillOf(pm.groupIndex);
+  const part = skill && skill.statSets.length > 1 && skill.statSets.find((s) => s.statSetIndex === pm.statSetIndex);
+  return part ? `${pm.skillName}: ${part.label}` : pm.skillName;
+}
+
 function drawHead() {
   const c = base.state.character;
   $("who").textContent = `${c.ascendClassName && c.ascendClassName !== "None" ? c.ascendClassName : c.className} เลเวล ${c.level}, ${c.allocatedNodes} passive`;
@@ -257,7 +264,7 @@ function drawHead() {
     el("div", { className: "name" }, name),
     el("div", { className: "value" }, `${options.signed && value > 0 ? "+" : ""}${num(value, options.digits)}${options.unit || ""}`.replace("-", "−")),
     delta(before, value, options), sub && el("div", { className: "sub" }, sub)));
-  add((METRICS[pm.name] || [])[0] || pm.name || "ดาเมจ", pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, pm.skillName);
+  add((METRICS[pm.name] || [])[0] || pm.name || "ดาเมจ", pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, mainSource(pm));
   if (isCombo()) {
     const c1 = comboOf(base.state), c2 = comboOf(now) || c1;
     const average = (c) => c.ComboIgniteDPS * Math.min(1, c.EffectiveIgniteDuration / relight);
@@ -330,6 +337,8 @@ function drawNotes() {
   if (metric) facts.push(`${metric[0]} คือ${metric[1]}`);
   if ((base.fight || {}).enemy === "Neutral") facts.push("ทุกบิลด์เจอเป้าเดียวกันที่ไม่มีความต้านทาน เกราะ หรือการหลบ และเปิดทุกอย่างของบิลด์เต็มที่ จึงใช้เทียบคร่าว ๆ ข้ามบิลด์ได้");
   else facts.push(`หักความต้านทานของ${ENEMIES[(base.fight || {}).enemy] || "ศัตรู"} แล้ว`);
+  const pm = base.state.primaryMetric || {};
+  if (mainSource(pm) !== pm.skillName) facts.push(`${pm.skillName} มีหลายส่วน ตัวเลขหลักคือส่วนที่แรงสุดส่วนเดียว ถ้าส่วนนั้นมีเงื่อนไข เช่น ต้องแช่แข็งศัตรูก่อน เลขจะสูงกว่าที่ทำได้ต่อเนื่อง ดูส่วนอื่นได้ในแท็บสกิล`);
   const ticked = (base.profMeta || {}).exportedConditions || [];
   if (ticked.length) facts.push(`เงื่อนไขที่ติ๊กมาจาก PoB และยังมีผล: ${ticked.join(", ")}`);
   if (isCombo()) {
