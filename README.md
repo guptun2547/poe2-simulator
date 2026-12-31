@@ -8,6 +8,7 @@ The numbers come from [Path of Building PoE2](https://github.com/PathOfBuildingC
 
 - **Web page**: shows damage, EHP, Life regen, resistances and skills for both weapon sets. Swap runes, supports, gem levels or whole items and see each gain and loss.
 - **Same scale for every build**: the main figure uses a target without resistances, so you can compare your build with someone else's.
+- **DPS by skill**: an estimate for every skill, with the weapon set that is stronger for it. Skills that Path of Building cannot calculate yet, such as Summon Squire, are named instead of counted.
 - **Says what it leaves out**: the page lists every line on your items, gems and passives that Path of Building does not count.
 - **Trade search**: looks for upgrades on the official trade site, tests each item in your build, and links to the exact listing.
 - **Build library**: imports builds other players share and shows where they agree, where they differ, and what their choices do on yours.

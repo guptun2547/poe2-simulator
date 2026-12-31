@@ -217,6 +217,12 @@ function M.checkExport(xmlText)
 		end
 	end
 	table.sort(res.mismatches, function(a, b) return a.stat < b.stat end)
+	-- What the owner saw in PoB for the selected skill, with the enemy and conditions set there
+	local saved = tonumber(xmlText:match('<PlayerStat stat="CombinedDPS" value="([^"]+)"'))
+	local mainGroup = build.skillsTab.socketGroupList[build.mainSocketGroup]
+	if saved and saved > 0 and mainGroup then
+		res.savedDPS, res.savedSkill = M.roundNum(saved, 1), M.getGroupSkillName(mainGroup)
+	end
 	return res
 end
 
@@ -266,20 +272,27 @@ end
 
 function M.getGroupPrimaryActiveGem(group)
 	if not group or not group.gemList then return nil end
+	local switchedOff = nil
 	for _, g in ipairs(group.gemList) do
 		local ge = g.grantedEffect or (g.gemData and g.gemData.grantedEffect)
-		if ge and not ge.support then
-			return g
-		end
-		if g.gemData and g.gemData.grantedEffectList then
+		local isActive = ge and not ge.support
+		if not isActive and g.gemData and g.gemData.grantedEffectList then
 			for _, gel in ipairs(g.gemData.grantedEffectList) do
-				if not gel.support and not gel.hideFromSideBar then
-					return g
-				end
+				if not gel.support and not gel.hideFromSideBar then isActive = true end
 			end
 		end
+		if isActive then
+			if g.enabled ~= false then return g end
+			switchedOff = switchedOff or g
+		end
 	end
-	return group.gemList[1]
+	return switchedOff or group.gemList[1]
+end
+
+-- Whether the group gives a skill: PoB ignores a group, or a gem in it, that its owner switched off
+local function isGroupInUse(group)
+	if group.enabled == false or not group.gemList or #group.gemList == 0 then return false end
+	return M.getGroupPrimaryActiveGem(group).enabled ~= false
 end
 
 function M.getPrimaryGrantedEffect(group, activeGem)
@@ -362,7 +375,7 @@ local function isGemlingOilIgniteCandidate()
 	local spiritAmbiguous = false
 	local oilGroup, berserkGroup, opGroup
 	for _, group in ipairs(build.skillsTab.socketGroupList or {}) do
-		if group.enabled ~= false and group.gemList and #group.gemList > 0 then
+		if isGroupInUse(group) then
 			local gName = M.getGroupSkillName(group)
 			if gName == "Oil Grenade" then
 				hasOilGrenade = true
@@ -578,7 +591,7 @@ function M.applyProfile(options)
 		if cfgSet.input.conditionEnemyIgnited == nil then
 			local hasIgniteCapable = false
 			for idx, group in ipairs(build.skillsTab.socketGroupList or {}) do
-				if group.enabled ~= false and group.source ~= "Default Attack" and group.gemList and #group.gemList > 0 then
+				if group.source ~= "Default Attack" and isGroupInUse(group) then
 					local ag = M.getGroupPrimaryActiveGem(group)
 					local ge = M.getPrimaryGrantedEffect(group, ag)
 					if ge and not ge.support and ge.statSets and ge.statSets[1] and not (ge.skillTypes and (ge.skillTypes[SkillType.Buff] or ge.skillTypes[SkillType.Aura] or ge.skillTypes[SkillType.Curse])) then
@@ -1555,6 +1568,33 @@ local function getRowMetric(ss, name)
 	return val
 end
 
+-- Estimated DPS of one part of a skill. For a skill without a rate of its own (perUse) PoB2 files the damage of a
+-- single use under CombinedDPS, so only its TotalDPS and damage over time are "per second".
+local function rowEstimate(ss)
+	if ss.Minion and (ss.Minion.CombinedDPS or 0) > 0 then return ss.Minion.CombinedDPS end
+	-- The hit of such a part is only worked out to know the strength of the oil; in the game it does not hit
+	if ss.noHit then return 0 end
+	if ss.perUse then
+		if (ss.TotalDPS or 0) > 0 then return ss.TotalDPS + (ss.TotalDotDPS or 0) end
+		-- Triggered at an unknown rate: neither the hit nor the ailments it leaves have a DPS, a lasting effect has
+		local own = (ss.TotalDotDPS or 0) - (ss.IgniteDPS or 0) - (ss.BleedDPS or 0) - (ss.PoisonDPS or 0)
+		return own > 0.5 and own or 0
+	end
+	return math.max(ss.WithIgniteDPS or 0, ss.WithBleedDPS or 0, ss.WithPoisonDPS or 0, ss.MergedTotalDPS or 0,
+		ss.MergedWithIgniteDPS or 0, ss.TotalDotDPS or 0, ss.CombinedDPS or 0, ss.TotalDPS or 0)
+end
+
+-- Ranks skills, their parts and the weapon sets they can be used with: the damage of one use counts only as a tie-break
+local function rowScore(ss)
+	local estimate = rowEstimate(ss)
+	return estimate > 0 and estimate or (ss.CombinedDPS or 0) * 1e-6
+end
+
+-- Merged projectiles are one hit, so they light one Ignite that is as many times stronger
+local function mergedWithIgnite(out, merged)
+	return (out.TotalDPS or 0) * merged + math.min((out.IgniteDPS or 0) * merged, data.misc.DotDpsCap or 35000000)
+end
+
 -- initEnv for a weapon set's defence snapshot. When the main socket group is used by the OTHER weapon set
 -- (e.g. a skill enabled on both sets resolves to set 1), PoB2 swaps that group's skills in activeSkillList for
 -- the other set's versions but leaves env.player.mainSkill on the discarded instance, which perform() never
@@ -1798,7 +1838,7 @@ function M.evaluateBuildState(options)
 	-- Pick representative socket group for WS1 & WS2
 	local repGroup1, repGroup2 = 1, 1
 	for idx, group in ipairs(build.skillsTab.socketGroupList or {}) do
-		if group.enabled ~= false and group.gemList and #group.gemList > 0 then
+		if isGroupInUse(group) then
 			if group.set1 ~= false and group.set2 == false then repGroup1 = idx end
 			if group.set2 ~= false and group.set1 == false then repGroup2 = idx end
 		end
@@ -1825,6 +1865,8 @@ function M.evaluateBuildState(options)
 	local ws2NoAmmo = isWeaponAmmoDisabled(w1SwapItem)
 	local doubleMerging1 = getDoubleMergingChanceForWs(1)
 	local doubleMerging2 = getDoubleMergingChanceForWs(2)
+	local w2SwapSlot = build.itemsTab.slots["Weapon 2 Swap"]
+	local hasSecondSet = w1SwapItem ~= nil or (w2SwapSlot ~= nil and w2SwapSlot.selItemId > 0)
 
 	-- Audit enabled active skills & all statSets
 	local skills = {}
@@ -1845,14 +1887,14 @@ function M.evaluateBuildState(options)
 	end
 
 	for gIdx, group in ipairs(build.skillsTab.socketGroupList or {}) do
-		if group.enabled ~= false and group.gemList and #group.gemList > 0 and (not filterMap or filterMap[gIdx]) then
+		if isGroupInUse(group) and (not filterMap or filterMap[gIdx]) then
 			local activeGem = M.getGroupPrimaryActiveGem(group)
 			local ge = M.getPrimaryGrantedEffect(group, activeGem)
 			if ge and not ge.support then
 				local skillName = M.getGroupSkillName(group)
 				local effLevel = (activeGem.level or 1) + (activeGem.corruptLevel or 0)
 				local quality = activeGem.quality or 0
-				local ws = 1
+				local ws, eitherSet = 1, false
 				local wsLabel = build.skillsTab:GetSocketGroupWeaponSetLabel(group)
 				if group.set2 ~= false and group.set1 == false then
 					ws = 2
@@ -1861,15 +1903,20 @@ function M.evaluateBuildState(options)
 				elseif group.set1 ~= false and group.set2 ~= false then
 					-- Check weapon restriction for crossbow bolts vs grenades
 					local needsAmmo = ge.skillTypes and ge.skillTypes[SkillType.CrossbowSkill] and not ge.skillTypes[SkillType.Grenade]
-					if needsAmmo and ws1NoAmmo and not ws2NoAmmo then ws = 2 end
+					if needsAmmo and ws1NoAmmo and not ws2NoAmmo then ws = 2 else eitherSet = hasSecondSet end
 				end
 
 				local isBuffOrUtility = ge.skillTypes and (ge.skillTypes[SkillType.Aura] or ge.skillTypes[SkillType.Buff] or ge.skillTypes[SkillType.Curse] or ge.skillTypes[SkillType.Warcry])
 				local isDefault = (group.source == "Default Attack")
 
-				local statSetsOut = {}
+				local statSetsOut, bestSetScore, problem = nil, -1, nil
 				local numSS = #(ge.statSets or {})
-				if (not fast or options.allStatSets or not isBuffOrUtility) and numSS >= 1 then
+				local chosenSet = ws
+				-- A skill enabled in both weapon sets is used with the set that is stronger for it, and the figures say which
+				local setsToTry = (eitherSet and not isDefault) and { 1, 2 } or { ws }
+				for _, ws in ipairs((not fast or options.allStatSets or not isBuffOrUtility) and setsToTry or {}) do
+					if isBuffOrUtility and bestSetScore == 0 then break end -- a buff that deals no damage in the first set
+					local rows, setScore, setProblem = {}, 0, nil
 					for ssIdx = 1, numSS do
 						local ss = ge.statSets[ssIdx]
 						local oilPermyriad = getConstantStatValue(ss, "skill_main_hand_total_attack_fire_damage_permyriad_to_add_as_unscalable_damage_to_oil_ground_ignite")
@@ -1890,6 +1937,12 @@ function M.evaluateBuildState(options)
 							local effIgniteDur = (out.IgniteDuration or 0) * moreIgnDurMult
 
 							local minionOut = sEnv.minion and sEnv.minion.output or nil
+							-- PoB returns nothing, not an error, for these: say so instead of showing a skill without damage
+							if ge.skillTypes and ge.skillTypes[SkillType.CreatesMinion] and not minionOut then
+								setProblem = { code = "minion" }
+							elseif ms and ms.disableReason then
+								setProblem = { code = "disabled", text = ms.disableReason }
+							end
 							local minionCount = minionOut and getMinionCount(out, ge, activeGem) or nil
 							local ssRow = {
 								statSetIndex = ssIdx,
@@ -1918,6 +1971,7 @@ function M.evaluateBuildState(options)
 								mergedProjectilesMax = isMerging and mergedMax or nil,
 								MergedAverageHit = isMerging and M.roundNum((out.AverageHit or out.AverageDamage or 0) * mergedExpected, 2) or nil,
 								MergedTotalDPS = isMerging and M.roundNum((out.TotalDPS or 0) * mergedExpected, 2) or nil,
+								MergedWithIgniteDPS = isMerging and M.roundNum(mergedWithIgnite(out, mergedExpected), 2) or nil,
 								AreaOfEffectRadiusMetres = M.roundNum(out.AreaOfEffectRadiusMetres or 0, 2),
 								IgniteChance = M.roundNum(out.IgniteChancePerHit or out.IgniteChance or 0, 2),
 								IgniteDuration = M.roundNum(out.IgniteDuration or 0, 2),
@@ -1935,10 +1989,13 @@ function M.evaluateBuildState(options)
 									Life = M.roundNum(minionOut.Life or 0, 0),
 								} or nil,
 							}
+							ssRow.perUse = (ms and ms.skillData and ms.skillData.showAverage) and true or nil
+							ssRow.noHit = suppressNoHit or nil
+							ssRow.EstimatedDPS = M.roundNum(rowEstimate(ssRow), 2)
 							if options.hideoutPanel and not isDefault and not isBuffOrUtility and not suppressNoHit then
 								ssRow.Hideout = hideoutPanel(gIdx, group, activeGem, ge, ssIdx, ws)
 							end
-							table.insert(statSetsOut, ssRow)
+							table.insert(rows, ssRow)
 
 							if suppressNoHit then
 								local fireStored = out.FireStoredCombinedAvg or 0
@@ -2003,10 +2060,16 @@ function M.evaluateBuildState(options)
 								end
 							end
 						elseif sErr then
-							table.insert(statSetsOut, { statSetIndex = ssIdx, label = ss.label or ("Set " .. ssIdx), error = tostring(sErr) })
+							table.insert(rows, { statSetIndex = ssIdx, label = ss.label or ("Set " .. ssIdx), error = tostring(sErr) })
 						end
 					end
+					for _, row in ipairs(rows) do setScore = math.max(setScore, rowScore(row)) end
+					if setScore > bestSetScore then
+						statSetsOut, bestSetScore, problem, chosenSet = rows, setScore, setProblem, ws
+					end
 				end
+				ws = chosenSet
+				statSetsOut = statSetsOut or {}
 
 				local gemListOut = {}
 				for _, g in ipairs(group.gemList or {}) do
@@ -2039,6 +2102,7 @@ function M.evaluateBuildState(options)
 					isDefault = isDefault,
 					isCurse = ge.skillTypes ~= nil and ge.skillTypes[SkillType.AppliesCurse] == true,
 					statSets = statSetsOut,
+					problem = problem,
 					gems = gemListOut,
 				})
 			end
@@ -2049,13 +2113,14 @@ function M.evaluateBuildState(options)
 	local combos = {}
 	local hazards = {}
 	if #setupCandidates > 0 and #detonatorCandidates > 0 then
-		-- Pick highest setup unscalable Fire and highest detonator activeBurnFactor (excluding setup skill itself unless alone)
+		-- Pick the most oil Fire and the detonator that burns hardest with it (not the setup skill itself unless alone)
 		table.sort(setupCandidates, function(a, b) return a.unscalableFireAdded > b.unscalableFireAdded end)
 		local setup = setupCandidates[1]
 		local bestDet = nil
+		local function burnWith(d) return (setup.unscalableFireAdded + d.detFireExpected) * d.activeBurnFactor end
 		for _, d in ipairs(detonatorCandidates) do
 			if d.groupIndex ~= setup.groupIndex then
-				if not bestDet or d.activeBurnFactor > bestDet.activeBurnFactor then
+				if not bestDet or burnWith(d) > burnWith(bestDet) then
 					bestDet = d
 				end
 			end
@@ -2111,7 +2176,7 @@ function M.evaluateBuildState(options)
 
 			-- Detect Baby-Ignite hazards on setup skill (e.g. Avatar of Fire, or Ring/Glove/Jewel Fire without Elemental Focus)
 			for _, h in ipairs(hitNonDetonatorSets) do
-				if h.groupIndex == setup.groupIndex and h.fireStored > 1 and h.igniteChance > 0 then
+				if h.groupIndex == setup.groupIndex and h.ws == setup.ws and h.fireStored > 1 and h.igniteChance > 0 then
 					table.insert(hazards, {
 						code = "BABY_IGNITE_HAZARD",
 						severity = "HIGH",
@@ -2149,17 +2214,7 @@ function M.evaluateBuildState(options)
 	for _, s in ipairs(skills) do
 		if not s.isDefault then
 			for _, ss in ipairs(s.statSets or {}) do
-				local minionDps = ss.Minion and ss.Minion.CombinedDPS or 0
-				local sc = math.max(
-					ss.WithIgniteDPS or 0,
-					ss.WithBleedDPS or 0,
-					ss.WithPoisonDPS or 0,
-					ss.MergedTotalDPS or 0,
-					ss.TotalDotDPS or 0,
-					ss.CombinedDPS or 0,
-					ss.TotalDPS or 0,
-					minionDps
-				)
+				local sc = rowScore(ss)
 				if sc > bestSkillScore then
 					bestSkillScore = sc
 					bestSkill = s
@@ -2191,6 +2246,7 @@ function M.evaluateBuildState(options)
 						primary.skillName = s.skillName
 						primary.groupIndex = s.groupIndex
 						primary.statSetIndex = ss.statSetIndex
+						primary.weaponSet = s.ws
 					end
 				end
 			end
@@ -2213,6 +2269,7 @@ function M.evaluateBuildState(options)
 		elseif bestSS then
 			primary.groupIndex = bestSkill.groupIndex
 			primary.statSetIndex = bestSS.statSetIndex
+			primary.weaponSet = bestSkill.ws
 			local mDps = bestSS.Minion and (bestSS.Minion.CombinedDPS or 0) or 0
 			local cDps = bestSS.CombinedDPS or 0
 			local tDps = bestSS.TotalDPS or 0
@@ -2220,12 +2277,15 @@ function M.evaluateBuildState(options)
 			local ignDps = bestSS.IgniteDPS or 0
 			local psnDps = bestSS.PoisonDPS or 0
 			local bldDps = bestSS.BleedDPS or 0
-			if mDps > math.max(cDps, tDps) and mDps > 0 then
+			if bestSS.perUse and mDps == 0 and bestSS.EstimatedDPS > 0 then
+				primary.name = dotDps > tDps and "TotalDotDPS" or "TotalDPS"
+				primary.value = math.max(dotDps, tDps)
+			elseif mDps > math.max(cDps, tDps) and mDps > 0 then
 				primary.name = "MinionCombinedDPS"
 				primary.value = mDps
 			elseif ignDps > 0 and ignDps >= math.max(tDps * 0.25, dotDps * 0.5) and (bestSS.WithIgniteDPS or 0) > 0 then
-				primary.name = "WithIgniteDPS"
-				primary.value = bestSS.WithIgniteDPS
+				primary.name = bestSS.isMerging and "MergedWithIgniteDPS" or "WithIgniteDPS"
+				primary.value = bestSS[primary.name]
 			elseif psnDps > 0 and psnDps >= tDps * 0.25 and (bestSS.WithPoisonDPS or 0) > 0 then
 				primary.name = "WithPoisonDPS"
 				primary.value = bestSS.WithPoisonDPS
@@ -2245,6 +2305,16 @@ function M.evaluateBuildState(options)
 				primary.name = "TotalDPS"
 				primary.value = tDps
 			end
+			primary.perUse = (bestSS.perUse and mDps == 0 and bestSS.EstimatedDPS == 0) and true or nil -- damage of one use, not per second
+		end
+		-- The build's real damage may be in a skill PoB cannot calculate. Then the best of the rest is a side effect
+		-- worth next to nothing, not the damage of the build: name the skills that are missing instead.
+		if (primary.value or 0) < 20 * (build.characterLevel or 1) then
+			local missing = {}
+			for _, s in ipairs(skills) do
+				if s.problem and not s.isDefault then table.insert(missing, s.skillName) end
+			end
+			if #missing > 0 then primary.missing = missing end
 		end
 	end
 
@@ -2403,6 +2473,9 @@ function M.createFastMetricEvaluator(baseState, opts)
 		local tIdx = opts.groupIndex or pm.groupIndex or (baseState and baseState.bestSkillGroupIndex) or 1
 		local tGroup = build.skillsTab.socketGroupList[tIdx]
 		local tWs = (tGroup and tGroup.set2 ~= false and tGroup.set1 == false) and 2 or 1
+		for _, s in ipairs(baseState and baseState.skills or {}) do
+			if s.groupIndex == tIdx then tWs = s.ws end -- the set the exact evaluation chose
+		end
 		local tSsIdx = opts.statSetIndex or (tIdx == pm.groupIndex and pm.statSetIndex) or 1
 		if useFullDPS then
 			-- Full DPS counts each skill with the statSet selected in the build, so keep that selection
@@ -2424,6 +2497,8 @@ function M.createFastMetricEvaluator(baseState, opts)
 				val = out.FullDPS or 0 -- already includes FullDotDPS
 			elseif pmName == "MinionCombinedDPS" and out.Minion then
 				val = (out.Minion.CombinedDPS or out.Minion.TotalDPS or 0) * getMinionCount(out, tGe, M.getGroupPrimaryActiveGem(tGroup))
+			elseif pmName == "MergedWithIgniteDPS" and isMerging then
+				val = mergedWithIgnite(out, mergedFragments(out.ProjectileCount or 1, dmChance))
 			elseif pmName == "MergedTotalDPS" and isMerging then
 				val = (out.TotalDPS or 0) * mergedFragments(out.ProjectileCount or 1, dmChance)
 			else

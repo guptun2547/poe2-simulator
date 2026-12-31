@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -482,6 +483,52 @@ def test_6_metric_consistency(tmp_path: Path) -> None:
     print(f"  PASS: DoT best swap {deltas[0]:+.1f}%, FullDPS {st['fullDPS']:.1f}, minions x3 = {v3:.0f}")
 
 
+def test_7_right_weapon_set_and_missing_skills(tmp_path: Path) -> None:
+    print("[Test 7] Weapon set of a skill, gems switched off, Merging with Ignite, skills PoB cannot calculate...")
+    base_xml = BUILD9.read_text(encoding="utf-8")
+    ice = {"nameSpec": "Ice Shot", "gemId": "Metadata/Items/Gems/SkillGemIceShot", "skillId": "IceShotPlayer", "variantId": "IceShot"}
+    squire = {"nameSpec": "Summon Squire", "gemId": "Metadata/Items/Gems/SkillGemAscendancySquireCompanion", "skillId": "SquireCompanionPlayer", "variantId": "SquireCompanion"}
+    weapons = ["Weapon 1", "Weapon 2", "Weapon 1 Swap", "Weapon 2 Swap"]
+    weak, strong = ("Rarity: RARE\n%s\nGuardian Bow\nAdds %s Damage" % x for x in (("Weak Bow", "100 to 101 Fire"), ("Strong Bow", "400 to 401 Cold")))
+
+    def summary(name: str, xml: str) -> dict[str, Any]:
+        path = tmp_path / f"{name}.xml"
+        path.write_text(xml, encoding="utf-8")
+        return run_sim_json(["summary", str(path)])["state"]
+
+    def bows(one: str, two: str) -> str:
+        return make_synthetic_xml(base_xml, [[ice]], extra_items={"Weapon 1": one, "Weapon 1 Swap": two}, clear_slots=weapons)
+
+    # A skill enabled in both sets is measured with the better weapon, wherever it is
+    second, first = summary("second", bows(weak, strong)), summary("first", bows(strong, weak))
+    pm2, pm1 = second["primaryMetric"], first["primaryMetric"]
+    assert_true((pm1["weaponSet"], pm2["weaponSet"]) == (1, 2), f"Wrong weapon set: {pm1}, {pm2}")
+    assert_true(pm1["value"] > 0 and abs(pm2["value"] / pm1["value"] - 1) < 0.001, f"The set changes the damage of the same bow: {pm1}, {pm2}")
+    sup = run_sim_json(["supports", str(tmp_path / "second.xml"), "--top", "3"])
+    assert_true(sup["baseline"]["primaryMetric"]["weaponSet"] == 2 and sup["bestSwaps"][0]["dPrimaryMetric"] > 5, f"Supports judged with the other bow: {sup['bestSwaps'][:2]}")
+
+    # PoB ignores a gem that is switched off
+    oil = re.search(r'<Gem [^>]*nameSpec="Oil Grenade"[^>]*/>', base_xml)
+    assert_true(oil is not None, "The fixture has no Oil Grenade")
+    shot = summary("no_oil", base_xml.replace(oil.group(0), oil.group(0).replace('enabled="true"', 'enabled="false"'), 1))
+    names = [s["skillName"] for s in shot["skills"]]
+    assert_true(not shot["combos"] and "Oil Grenade" not in names, f"A disabled gem is still used: {names}")
+
+    # The Ignite of a Merging skill counts on top of all its merged projectiles
+    pm = shot["primaryMetric"]
+    row = next(s for s in shot["skills"] if s["groupIndex"] == pm["groupIndex"])["statSets"][pm["statSetIndex"] - 1]
+    assert_true(pm["name"] == "MergedWithIgniteDPS" and pm["skillName"] == "Incendiary Shot", f"Unexpected metric: {pm}")
+    merged = row["mergedProjectilesExpected"]
+    assert_true(abs(pm["value"] / (row["MergedTotalDPS"] + row["IgniteDPS"] * merged) - 1) < 0.01, f"Merged hits or their Ignite are missing: {pm}, {row}")
+
+    # PoB has no figure for the Squire: name it rather than pass off another number as the build's damage
+    lone = summary("squire", make_synthetic_xml(base_xml, [[squire]], clear_slots=weapons))
+    problem = next(s for s in lone["skills"] if s["skillName"] == "Summon Squire")["problem"]
+    assert_true(problem["code"] == "minion" and "Summon Squire" in lone["primaryMetric"]["missing"], f"The Squire is not reported: {lone['primaryMetric']}")
+    assert_true("missing" not in pm and "missing" not in pm1, "A build with real damage is reported as unknown")
+    print(f"  PASS: set 2 bow {pm2['value']:.0f}, Merging with Ignite {pm['value']:.0f}")
+
+
 TESTS = [
     test_1_build8_vs_build9,
     test_2_supports_whatif_tree,
@@ -489,6 +536,7 @@ TESTS = [
     test_4_multi_archetypes,
     test_5_advisor_and_eval,
     test_6_metric_consistency,
+    test_7_right_weapon_set_and_missing_skills,
 ]
 
 

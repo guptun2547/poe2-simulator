@@ -283,6 +283,18 @@ def test_8_both_languages() -> None:
     check(not thai.search(server), "the server answers in Thai")
 
 
+def test_9_every_main_figure_has_a_name() -> None:
+    engine = (ROOT_DIR / "pob_core.lua").read_text(encoding="utf-8")
+    script = (ROOT_DIR / "web" / "app.js").read_text(encoding="utf-8")
+    used = {n for line in re.findall(r"primary\.name = (.*)", engine) for n in re.findall(r'"(\w+)"', line)}
+    named = set(re.findall(r"^  (\w+): \[both\(", script[script.index("const METRICS"):script.index("const comboOf")], re.M))
+    check(len(used) > 5 and used <= named, f"the page shows the raw name of {used - named}")
+    got = Page().post("/api/build", {"source": BUILD9.read_text(encoding="utf-8")})
+    rows = [part for skill in got["state"]["skills"] for part in skill["statSets"]]
+    check(rows and all("EstimatedDPS" in r for r in rows if "error" not in r), "a skill without an estimate")
+    check(all(r["EstimatedDPS"] == 0 for r in rows if r.get("noHit")) and any(r.get("noHit") for r in rows), "the oil on the ground is shown as a hit")
+
+
 def main() -> int:
     wanted = sys.argv[1:]
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and (not wanted or any(n.startswith(w) for w in wanted))]

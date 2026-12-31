@@ -219,6 +219,9 @@ def print_summary(data: dict[str, Any]) -> None:
     for s in st.get("skills") or []:
         if s.get("isDefault") and len(s.get("gems") or []) <= 1:
             continue
+        sets = s.get("weaponSetLabel")
+        if sets == "Both":
+            sets = f"Both ({s.get('ws')})"  # the set the figures are for
         for ss in s.get("statSets") or []:
             avg_hit = ss.get("MergedAverageHit") or ss.get("AverageHit") or ss.get("AverageDamage") or 0
             hit_dps = ss.get("MergedTotalDPS") or ss.get("TotalDPS") or 0
@@ -227,7 +230,7 @@ def print_summary(data: dict[str, Any]) -> None:
             extra = f"{ss.get('AreaOfEffectRadiusMetres', 0)}m / {ss.get('Cooldown', 0)}s / {dur_val}s"
             print(
                 f"| {s.get('groupIndex')} | {s.get('skillName')} (L{s.get('effectiveLevel')} Q{s.get('quality')}) | "
-                f"{s.get('weaponSetLabel')} | {ss.get('label')} | {fmt_num(avg_hit)} | "
+                f"{sets} | {ss.get('label')} | {fmt_num(avg_hit)} | "
                 f"{fmt_num(hit_dps)} | {fmt_num(ail_dps)} | {extra} |"
             )
 

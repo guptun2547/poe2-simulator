@@ -257,6 +257,7 @@ const METRICS = {
   WithPoisonDPS: [both("DPS with Poison", "DPS รวมพิษ"), both("hit damage plus Poison while the skill is used without a pause", "ดาเมจจากการตีบวกพิษ โดยใช้สกิลนี้ไม่หยุด")],
   WithBleedDPS: [both("DPS with Bleed", "DPS รวม Bleed"), both("hit damage plus Bleed while the skill is used without a pause", "ดาเมจจากการตีบวก Bleed โดยใช้สกิลนี้ไม่หยุด")],
   TotalDotDPS: [both("Damage over time DPS", "DPS ดาเมจต่อเนื่อง"), both("the damage over time while the skill's effect is on the enemy", "ดาเมจต่อเนื่องตอนที่ผลของสกิลยังติดอยู่บนศัตรู")],
+  MergedWithIgniteDPS: [both("DPS with Ignite", "DPS รวม Ignite"), both("hit damage when the projectiles merge into one hit, plus the Ignite of that hit, while the skill is used without a pause", "ดาเมจจากการตีเมื่อเศษกระสุนรวมเป็นการโดนครั้งเดียว บวก Ignite จากการโดนนั้น โดยใช้สกิลนี้ไม่หยุด")],
   MergedTotalDPS: [both("DPS with merged projectiles", "DPS รวมเศษกระสุน"), both("hit damage when the projectiles merge into one hit and the skill is used without a pause", "ดาเมจจากการตีเมื่อเศษกระสุนรวมเป็นการโดนครั้งเดียว โดยใช้สกิลนี้ไม่หยุด")],
   CombinedDPS: [both("DPS", "DPS"), both("hits and lasting effects of the main skill while it is used without a pause", "ดาเมจจากการตีและผลต่อเนื่องของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด")],
   TotalDPS: [both("Hit DPS", "DPS จากการตี"), both("hit damage of the main skill while it is used without a pause", "ดาเมจจากการตีของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด")],
@@ -265,7 +266,7 @@ const comboOf = (state) => ((state || {}).combos || [])[0];
 const isCombo = () => (base.state.primaryMetric || {}).name === "ComboIgniteDPS" && Boolean(comboOf(base.state));
 
 /* ---------- drawing ---------- */
-function draw() { drawHead(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
+function draw() { drawHead(); drawDps(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
 
 // "Snipe: Icy Blast": a skill can have several parts and the figure counts only one of them
 function mainSource(pm) {
@@ -284,7 +285,10 @@ function drawHead() {
     el("div", { className: "name" }, name),
     el("div", { className: "value" }, `${options.signed && value > 0 ? "+" : ""}${num(value, options.digits)}${options.unit || ""}`.replace("-", "−")),
     delta(before, value, options), sub && el("div", { className: "sub" }, sub)));
-  add(pick((METRICS[pm.name] || [])[0]) || pm.name || tr("Damage", "ดาเมจ"), pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, mainSource(pm));
+  if (pm.missing) figures.push(el("div", { className: "figure" }, el("div", { className: "name" }, "DPS"),
+    el("div", { className: "value none" }, tr("Cannot be estimated", "ประเมินไม่ได้")), el("div", { className: "sub" }, tr("See the skills below", "ดูเหตุผลรายสกิลด้านล่าง"))));
+  else add(`${pm.perUse ? tr("Damage of one use", "ดาเมจต่อการใช้หนึ่งครั้ง") : pick((METRICS[pm.name] || [])[0]) || pm.name || tr("Damage", "ดาเมจ")} (${tr("estimate", "ประมาณ")})`,
+    pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, mainSource(pm));
   if (isCombo()) {
     const c1 = comboOf(base.state), c2 = comboOf(now) || c1;
     add(tr("Total per Ignite", "รวมต่อการจุดไฟหนึ่งครั้ง"), c1.TotalDamagePerIgnite, c2.TotalDamagePerIgnite, { percent: true }, tr(`if it burns for the full ${num(c2.EffectiveIgniteDuration, 1)} s`, `ถ้าไหม้ครบ ${num(c2.EffectiveIgniteDuration, 1)} วิ`));
@@ -299,6 +303,48 @@ function drawHead() {
   } else add("Life regen", w1.LifeRegenRecovery, n1.LifeRegenRecovery, regen, tr("per second", "ต่อวินาที"));
   add("Chaos res", main[0].ChaosResist, main[1].ChaosResist, { unit: "%" });
   $("headline").replaceChildren(...figures);
+}
+
+// PoB's own sentence is kept unless it is one of the common ones about the weapon
+function problemText({ code, text = "" }) {
+  if (code === "minion") return tr("PoB cannot calculate this companion yet", "PoB ยังคำนวณดาเมจของ companion ตัวนี้ไม่ได้");
+  return /weapon/i.test(text) ? tr("Cannot be used with the equipped weapon", "ใช้กับอาวุธที่ใส่อยู่ไม่ได้") : text;
+}
+
+// Every skill that deals damage with its strongest part, like the skill list of PoB, then the ones without a figure
+function drawDps() {
+  const now = after ? after.state : base.state, two = hasTwoSets(), rows = [], missing = [];
+  const strongest = (skill) => skill && skill.statSets.reduce((a, b) => ((b.EstimatedDPS || 0) > (a.EstimatedDPS || 0) || (!a.EstimatedDPS && !b.EstimatedDPS && (b.AverageHit || 0) > (a.AverageHit || 0)) ? b : a), {});
+  for (const skill of now.skills.filter((s) => !s.isDefault)) {
+    const part = strongest(skill), old = strongest(skillOf(skill.groupIndex)) || {};
+    if (skill.problem) missing.push(skill);
+    else if (part.EstimatedDPS || (part.perUse && !part.noHit && part.AverageHit)) rows.push({ skill, part, value: part.EstimatedDPS || 0, before: old.EstimatedDPS || 0 });
+  }
+  rows.sort((a, b) => b.value - a.value || (b.part.AverageHit || 0) - (a.part.AverageHit || 0));
+  const line = (name, sub, cells, before, value) => el("tr", {}, el("th", { scope: "row" }, name, sub && el("small", {}, sub)),
+    cells.map((v) => el("td", {}, v ? num(v) : "–")), el("td", { className: "total" }, value ? num(value) : "–", delta(before, value, { percent: true })));
+  const body = rows.map(({ skill, part, value, before }) => line(skill.skillName,
+    [skill.statSets.length > 1 && part.label, two && `${tr("set", "ชุด")} ${skill.ws}`, part.Minion && tr("minions", "มินเนียน"), part.perUse && !value && tr("no DPS: it depends on how often it triggers", "ไม่มี DPS เพราะขึ้นกับว่าทำงานบ่อยแค่ไหน")].filter(Boolean).join(", "),
+    part.Minion ? [0, 0, 0] : [part.MergedAverageHit || part.AverageHit, part.MergedTotalDPS || part.TotalDPS, part.isMerging && part.MergedWithIgniteDPS > part.MergedTotalDPS ? part.MergedWithIgniteDPS - part.MergedTotalDPS : value && part.TotalDotDPS], before, value));
+  if (isCombo()) {
+    const c1 = comboOf(base.state), c2 = comboOf(now) || c1;
+    body.unshift(line(`${c2.setupSkill} + ${c2.detonatorSkill}`, tr("while one Ignite burns", "ช่วงที่ไฟหนึ่งก้อนกำลังไหม้"), [0, 0, c2.ComboIgniteDPS], c1.ComboIgniteDPS, c2.ComboIgniteDPS));
+  }
+  const parts = [el("h2", {}, tr("Estimated DPS by skill", "DPS โดยประมาณ แยกรายสกิล"))];
+  if (body.length) parts.push(el("div", { className: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, [tr("Skill", "สกิล"), tr("Per hit", "ต่อครั้ง"), tr("Hit DPS", "DPS จากการตี"), tr("Ignite and other DoT", "Ignite และดาเมจต่อเนื่อง"), tr("Estimated DPS", "DPS ประมาณ")].map((t) => el("th", { scope: "col" }, t)))),
+    el("tbody", {}, body))));
+  if (missing.length) {
+    const reasons = new Map();
+    for (const s of missing) { const why = problemText(s.problem); reasons.set(why, [...(reasons.get(why) || []), s.skillName]); }
+    parts.push(el("p", {}, tr("No figure for these skills:", "สกิลที่ไม่มีตัวเลข:")), el("ul", {}, [...reasons].map(([why, names]) => el("li", {}, `${names.join(", ")}: ${why}`))));
+  }
+  const saved = base.initMeta.exportCheck || {};
+  if (saved.savedDPS && rows.some((r) => r.skill.skillName === saved.savedSkill)) parts.push(el("p", {}, tr(
+    `PoB showed ${num(saved.savedDPS)} for ${saved.savedSkill}, with the enemy set in that build. Here no enemy defences are taken off, so the figure can differ.`,
+    `PoB แสดง ${saved.savedSkill} ไว้ ${num(saved.savedDPS)} ตามศัตรูที่ตั้งในบิลด์นั้น ส่วนหน้านี้ไม่หักการป้องกันของศัตรู เลขจึงต่างกันได้`)));
+  parts.push(el("p", {}, tr("Each figure is the strongest part of that skill used without a pause. Do not add them up.", "แต่ละค่าคือส่วนที่แรงสุดของสกิลนั้นเมื่อใช้ไม่หยุด ไม่ควรเอามาบวกกัน")));
+  $("dps").replaceChildren(...parts);
 }
 
 function drawNotes() {
@@ -333,11 +379,12 @@ function drawNotes() {
   const facts = [];
   if (check.compared && !check.different) facts.push(tr(`All ${check.compared} values that PoB saved in the code match the ones calculated here`, `ค่าทั้ง ${check.compared} ตัวที่ PoB บันทึกมาในโค้ดตรงกับที่คำนวณได้`));
   const metric = METRICS[(base.state.primaryMetric || {}).name];
-  if (metric) facts.push(tr(`${metric[0].en} is ${metric[1].en}`, `${metric[0].th} คือ${metric[1].th}`));
+  if (metric && !(base.state.primaryMetric || {}).missing && !(base.state.primaryMetric || {}).perUse) facts.push(tr(`${metric[0].en} is ${metric[1].en}`, `${metric[0].th} คือ${metric[1].th}`));
   facts.push(tr("Only the build counts: enemy resistances, armour and evasion take nothing away, and everything the build can switch on is on. Every build is measured the same way",
     "คิดจากบิลด์อย่างเดียว ไม่หักความต้านทาน เกราะ หรือการหลบของศัตรู และเปิดทุกอย่างของบิลด์เต็มที่ ทุกบิลด์จึงใช้เกณฑ์เดียวกัน"));
   const pm = base.state.primaryMetric || {};
-  if (mainSource(pm) !== pm.skillName) facts.push(tr(`${pm.skillName} has several parts and the main figure is the strongest one only. If that part has a condition, such as a Frozen enemy, the figure is higher than what you can keep up. The other parts are in the skills tab`,
+  if (hasTwoSets()) facts.push(tr("A skill that works with both weapon sets is measured with the set that is stronger for it", "สกิลที่ใช้ได้ทั้งสองชุดอาวุธ จะคิดด้วยชุดที่แรงกว่าสำหรับสกิลนั้น"));
+  if (!pm.missing && mainSource(pm) !== pm.skillName) facts.push(tr(`${pm.skillName} has several parts and the main figure is the strongest one only. If that part has a condition, such as a Frozen enemy, the figure is higher than what you can keep up. The other parts are in the skills tab`,
     `${pm.skillName} มีหลายส่วน ตัวเลขหลักคือส่วนที่แรงสุดส่วนเดียว ถ้าส่วนนั้นมีเงื่อนไข เช่น ต้องแช่แข็งศัตรูก่อน เลขจะสูงกว่าที่ทำได้ต่อเนื่อง ดูส่วนอื่นได้ในแท็บสกิล`));
   const ticked = (base.profMeta || {}).exportedConditions || [];
   if (ticked.length) facts.push(tr(`Conditions ticked in PoB that still apply: ${ticked.join(", ")}`,
