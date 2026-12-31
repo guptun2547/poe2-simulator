@@ -587,8 +587,11 @@ def main() -> int:
     tests = [t for t in TESTS if not wanted or any(w in t.__name__ for w in wanted)]
     shared = tempfile.TemporaryDirectory()  # never write to the cache that real searches use
     trade_plan.DEAD_STATS_PATH = Path(shared.name) / "dead.json"
+    # The ladder test checks what one run leaves in DEAD_STATS_PATH for the next: other tests write there too
+    alone = [t for t in tests if t is test_ladder_finds_the_best]
+    failures = [f for f in map(run_one, alone) if f]
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        failures = [f for f in pool.map(run_one, tests) if f]
+        failures += [f for f in pool.map(run_one, [t for t in tests if t not in alone]) if f]
     for failure in failures:
         print("\n" + failure)
     print(f"\n{len(tests) - len(failures)}/{len(tests)} trade and library tests passed")
