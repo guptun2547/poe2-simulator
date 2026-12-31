@@ -70,7 +70,8 @@
   - `python3 pob_sim.py supports <build> [--skill "<Name>"]`: Marginal support contribution + 1-for-1 swaps (including same-family Tier I/II/III swaps).
   - `python3 pob_sim.py tree <build>`: `allocMode`-aware (`Main`/`WS1`/`WS2`) + `From Nothing` passive optimizer and connectivity-verified refunds.
 - Use [pob_advisor.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_advisor.py) for a full build audit (`--no-trade` for offline; without it, it also runs the trade search below).
-- After any change run both: `python3 tests/verify_engine.py` (~35s) and `python3 tests/verify_trade.py` (~10s, offline). Pass a name such as `test_2` to run one. Fixtures live in `tests/fixtures/`.
+- [pob_web.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_web.py): the same engine as a web page for the user (`python3 pob_web.py`, local only). Paste a PoB code or share link, read the stats of both weapon sets, try runes, supports, gem levels and pasted items. Page files are in `web/`. It offers only runes that fit the item and supports that fit the skill, and warns when a rune is used more often than the game allows.
+- After any change run all: `python3 tests/verify_engine.py` (~35s), `python3 tests/verify_trade.py` (~10s, offline) and `python3 tests/verify_web.py` (~20s). Pass a name such as `test_2` to run one. Fixtures live in `tests/fixtures/`.
 - `whatif` **fails** (exit 1, `ERROR`) when a gem, node, slot or anoint does not exist, and says `CHECK WARNING` for more than 5 supports, extra passive points or mods PoB does not count. Never report such a row as a result.
 - **Reading results**:
   - `0%` in `tree` / `supports` only means no effect on the primary metric or EHP. Cooldown, AoE, extra projectiles, movement and immunities are **not** scored — never recommend refunding them on that basis alone.

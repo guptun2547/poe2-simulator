@@ -851,6 +851,11 @@ function M.applyMutations(mutations)
 		if curItem then
 			local raw = curItem.raw or ""
 			local runes = spec.runes or {}
+			for _, rName in ipairs(runes) do
+				if rName ~= "None" and not build.data.itemMods.Runes[rName] then
+					table.insert(log.errors, "Unknown rune: " .. tostring(rName))
+				end
+			end
 			if not raw:find("Sockets:", 1, true) and #(spec.runes or {}) > 0 then
 				raw = raw .. "\nSockets: " .. string.rep("S ", #runes):gsub("%s+$", "")
 			elseif spec.sockets then

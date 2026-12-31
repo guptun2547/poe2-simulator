@@ -290,6 +290,78 @@ if cmd == "summary" then
 	result.profMeta = profMeta
 	result.state = state
 
+elseif cmd == "inspect" then
+	-- Everything a user interface needs to show one build and to offer changes that can really be made to it
+	local xml = core.readFile(job.xmlPath)
+	result.initMeta = core.initBuild(xml, job.options)
+	result.profMeta = core.applyProfile(job.options)
+	result.state = core.evaluateBuildState(job.options)
+
+	local function modLines(item, listName)
+		local out = {}
+		for _, ml in ipairs(item[listName] or {}) do
+			if item:CheckModLineVariant(ml) then
+				local ok, shown = pcall(itemLib.formatModLine, ml)
+				local text = core.stripColors((ok and shown) or ml.line or "")
+				if #text > 0 then
+					table.insert(out, { text = text, counted = not ml.extra and #(ml.modList or {}) > 0 })
+				end
+			end
+		end
+		return out
+	end
+
+	result.items = {}
+	for _, entry in ipairs(core.collectEquippedSlots()) do
+		local item = entry.item
+		local _, _, anoint = extractCatalystAndAnoint(item)
+		local sockets = math.max(item.itemSocketCount or 0, #(item.runes or {}))
+		local row = {
+			slotName = entry.slotName, isJewel = entry.isJewel, name = item.title or item.name or item.baseName,
+			baseName = item.baseName, rarity = item.rarity, corrupted = item.corrupted and true or false,
+			quality = item.quality, anoint = anoint, sockets = sockets, runes = {}, validRunes = {},
+			enchants = modLines(item, "enchantModLines"), implicits = modLines(item, "implicitModLines"),
+			explicits = modLines(item, "explicitModLines"), runeMods = modLines(item, "runeModLines"),
+		}
+		for i = 1, sockets do row.runes[i] = item.runes and item.runes[i] or "None" end
+		if sockets > 0 and not entry.isJewel then
+			for _, rune in ipairs(build.itemsTab:GetValidRunesForItem(item)) do
+				-- The same rune does different things in different items, so its text belongs to this slot
+				if rune.name ~= "None" then
+					table.insert(row.validRunes, { name = rune.name, lines = rune.lines, limit = rune.limit })
+				end
+			end
+			table.sort(row.validRunes, function(x, y) return x.name < y.name end)
+		end
+		table.insert(result.items, row)
+	end
+
+	-- A support offered to many skills is described once
+	result.supportOptions, result.supportInfo = {}, {}
+	for gIdx, group in ipairs(build.skillsTab.socketGroupList or {}) do
+		local active = nil
+		local primary = core.getPrimaryGrantedEffect(group, core.getGroupPrimaryActiveGem(group))
+		for _, ds in ipairs(group.displaySkillList or {}) do
+			if ds.activeEffect and ds.activeEffect.grantedEffect == primary then active = ds break end
+		end
+		active = active or (group.displaySkillList and group.displaySkillList[group.mainActiveSkill or 1])
+		local names = {}
+		if active then
+			for _, gd in pairs(build.data.gems or {}) do
+				local ge = gd.grantedEffect
+				if ge and ge.support and not ge.hidden and not ge.fromItem and not ge.fromTree and not gd.uniqueTriggered
+					and calcLib.canGrantedEffectSupportActiveSkill(ge, active) then
+					table.insert(names, gd.name)
+					result.supportInfo[gd.name] = result.supportInfo[gd.name] or {
+						color = ge.color, families = ge.gemFamily, text = core.stripColors(ge.description or ""),
+					}
+				end
+			end
+			table.sort(names)
+		end
+		table.insert(result.supportOptions, { groupIndex = gIdx, names = names })
+	end
+
 elseif cmd == "profile" then
 	-- What a build is made of, in names only, so that many builds can be compared with each other
 	local xml = core.readFile(job.xmlPath)
@@ -589,17 +661,29 @@ elseif cmd == "whatif" then
 	local profMeta = core.applyProfile(job.options)
 	local baseState = core.evaluateBuildState(job.options)
 
+	local function runesOverLimit()
+		local found = {}
+		local env = build.calcsTab.mainEnv
+		for _, names in ipairs(env and env.itemWarnings and env.itemWarnings.augmentLimitWarning or {}) do found[names] = true end
+		return found
+	end
+	local overBefore = runesOverLimit()
+
 	local scenarioResults = {}
 	for _, sc in ipairs(job.scenarios or {}) do
 		core.initBuild(xml, job.options)
 		core.applyProfile(job.options)
 		local mutLog = core.applyMutations(sc.mutations or {})
+		for names in pairs(runesOverLimit()) do
+			if not overBefore[names] then table.insert(mutLog.warnings, "More runes than the game allows: " .. names) end
+		end
 		local st = core.evaluateBuildState({ baseState = baseState, metricRef = baseState.primaryMetric })
 		local summ = summarizeDelta(st, baseState)
 		summ.name = sc.name or "Scenario"
 		summ.applied = mutLog.applied
 		summ.warnings = mutLog.warnings
 		summ.errors = mutLog.errors
+		if job.fullState then summ.state = { ws1 = st.ws1, ws2 = st.ws2, skills = st.skills, itemWarnings = st.itemWarnings } end
 		table.insert(scenarioResults, summ)
 	end
 

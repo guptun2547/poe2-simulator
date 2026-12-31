@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Checks of the local web page's server. Runs the real engine; never contacts another site."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import sys
+import threading
+import time
+import traceback
+import zlib
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+sys.path.insert(0, str(ROOT_DIR / "tests"))
+
+import pob_web
+from pob_sim import run_pob_sim
+from verify_engine import make_synthetic_xml
+
+BUILD9 = ROOT_DIR / "tests" / "fixtures" / "build9.xml"
+
+
+def check(cond: bool, message: str) -> None:
+    if not cond:
+        raise AssertionError(message)
+
+
+def pob_code(xml: str) -> str:
+    return base64.urlsafe_b64encode(zlib.compress(xml.encode("utf-8"), 9)).decode("ascii")
+
+
+class Page:
+    """What the browser does: plain HTTP to the local server."""
+
+    def __init__(self, sim: pob_web.Simulator | None = None) -> None:
+        self.server = pob_web.make_server(0, sim)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def call(self, method: str, path: str, body: Any = None, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=90)
+        try:
+            data = json.dumps(body) if body is not None else None
+            conn.request(method, path, data, {"Content-Type": "application/json", **(headers or {})})
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    def post(self, path: str, body: Any, want: int = 200) -> dict[str, Any]:
+        status, raw = self.call("POST", path, body)
+        check(status == want, f"{path}: HTTP {status}, expected {want}: {raw[:300]!r}")
+        return json.loads(raw)
+
+
+def test_1_same_numbers_as_cli() -> None:
+    page, xml = Page(), BUILD9.read_text(encoding="utf-8")
+    source = pob_code(xml)
+    got = page.post("/api/build", {"source": source})
+    want = run_pob_sim({"command": "summary", "xmlPath": str(BUILD9), "options": {"profile": "auto"}})
+    for part in ("ws1", "ws2", "primaryMetric", "hazards", "breaks"):
+        check(got["state"][part] == want["state"][part], f"{part} differs from the summary command")
+
+    helmet = next(i for i in got["items"] if i["slotName"] == "Helmet")
+    check(helmet["sockets"] == len(helmet["runes"]) > 0, f"helmet sockets: {helmet['runes']}")
+    for item in got["items"]:
+        valid = {r["name"] for r in item["validRunes"]}
+        check(all(r == "None" or r in valid for r in item["runes"]), f"{item['slotName']}: a worn rune is not offered")
+    options = {o["groupIndex"]: o["names"] for o in got["supportOptions"]}
+    for skill in got["state"]["skills"]:
+        check(all(n in got["supportInfo"] for n in options[skill["groupIndex"]]), "a support is offered without its text")
+
+    runes = [*helmet["runes"][:-1], "Greater Rebirth Rune"]
+    mutations = {"setRunes": [{"slotName": "Helmet", "runes": runes}]}
+    web = page.post("/api/whatif", {"source": source, "mutations": mutations})
+    job = {"command": "whatif", "xmlPath": str(BUILD9), "options": {"profile": "auto"}, "scenarios": [{"name": "x", "mutations": mutations}]}
+    cli = run_pob_sim(job)["scenarios"][0]
+    for key in ("ws1Regen", "ws2Regen", "ws2EHP", "ws2Life", "primaryMetric"):
+        check(web[key] == cli[key], f"{key}: page {web[key]}, command {cli[key]}")
+    check(web["state"]["ws2"]["Life"] == cli["ws2Life"], "the full stats are not those of the changed build")
+    check(web["ws2Regen"] > got["state"]["ws2"]["LifeRegenRecovery"], "a regen rune did not raise regen")
+
+
+def test_2_changes_that_cannot_be_made() -> None:
+    page, source = Page(), BUILD9.read_text(encoding="utf-8")
+    ask = lambda mutations, want=200: page.post("/api/whatif", {"source": source, "mutations": mutations}, want)
+    check("Unknown rune" in ask({"setRunes": [{"slotName": "Helmet", "runes": ["No Such Rune"]}]})["errors"][0], "unknown rune accepted")
+    core = "Tzamoto's Soul Core of Ferocity"
+    twice = ask({"setRunes": [{"slotName": "Helmet", "runes": [core, core]}]})
+    check(any("More runes than the game allows" in w for w in twice["warnings"]), f"no warning for a rune over its limit: {twice['warnings']}")
+    once = ask({"setRunes": [{"slotName": "Helmet", "runes": [core, "None"]}]})
+    check(not once["warnings"], f"warning for an allowed rune: {once['warnings']}")
+    check(ask({"replaceItems": [{"slotName": "Ring 1", "rawText": "hello"}]})["errors"], "nonsense item accepted")
+    ask({"setTypo": []}, 400)
+    ask({}, 400)
+    ask({"setRunes": "Helmet"}, 400)
+
+
+def test_3_other_archetypes() -> None:
+    page, base = Page(), BUILD9.read_text(encoding="utf-8")
+    drain = {"nameSpec": "Essence Drain", "gemId": "Metadata/Items/Gems/SkillGemEssenceDrain", "skillId": "EssenceDrainPlayer", "variantId": "EssenceDrain"}
+    xml = make_synthetic_xml(base, skill_groups=[[drain]], clear_slots=["Weapon 1", "Weapon 1 Swap", "Weapon 2 Swap"])
+    got = page.post("/api/build", {"source": xml})
+    check(got["profMeta"]["appliedProfile"] == "none", "the Gemling profile leaked into another build")
+    check(not any(i["slotName"].endswith("Swap") for i in got["items"]), "a second weapon set appeared")
+    skill = next(s for s in got["state"]["skills"] if s["skillName"] == "Essence Drain")
+    names = next(o["names"] for o in got["supportOptions"] if o["groupIndex"] == skill["groupIndex"])
+    check(bool(names) and "Short Fuse II" not in names, "grenade supports offered to a spell")
+    res = page.post("/api/whatif", {"source": xml, "mutations": {"setGems": [{"groupIndex": skill["groupIndex"], "level": 10}]}})
+    check(res["dPrimaryMetric"] < 0, f"ten gem levels less did not cost damage: {res['dPrimaryMetric']}")
+
+
+def test_4_bad_input_and_other_sites() -> None:
+    calls: list[Any] = []
+    page = Page(pob_web.Simulator(engine=lambda job: calls.append(job) or {}))
+    code = pob_code(BUILD9.read_text(encoding="utf-8"))
+    for bad in ("", "   ", "hello", code[:900], str(BUILD9), "/etc/passwd", "file:///etc/passwd", "http://localhost:1/x",
+                "https://example.com/pob/x", "https://poe.ninja/poe2/builds/a/character/b/c", "<html></html>"):
+        answer = page.post("/api/build", {"source": bad}, 400)
+        check(bool(answer["error"]), f"no message for {bad[:40]!r}")
+    for body in ([1], {"source": 5}, {}):
+        page.post("/api/build", body, 400)
+    check(not calls, "the engine ran for input that is not a build")
+
+    good = {"source": code}
+    for headers in ({"Origin": "https://evil.example"}, {"Host": "evil.example"}, {"Content-Type": "text/plain"}):
+        status, _ = page.call("POST", "/api/build", good, headers)
+        check(status == 403, f"accepted a request with {headers}")
+    check(page.call("GET", "/../pob_web.py")[0] == 404 and page.call("GET", "/tests/fixtures/build9.xml")[0] == 404, "served a file it should not")
+    check(page.call("GET", "/")[0] == 200 and page.call("GET", "/app.js")[0] == 200, "the page itself is missing")
+    check(page.server.server_address[0] == "127.0.0.1", "reachable from other computers")
+
+    page.post("/api/build", good)
+    page.post("/api/build", good)
+    check(len(calls) == 1, f"the same build was calculated {len(calls)} times")
+
+    def broken(job: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("engine stopped")
+
+    check("เอนจิน" in Page(pob_web.Simulator(engine=broken)).post("/api/build", good, 500)["error"], "an engine failure has no message")
+
+
+def main() -> int:
+    wanted = sys.argv[1:]
+    tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and (not wanted or any(n.startswith(w) for w in wanted))]
+    failed = 0
+    for name, fn in tests:
+        start = time.time()
+        try:
+            fn()
+            print(f"PASS {name} ({time.time() - start:.1f}s)")
+        except Exception:
+            failed += 1
+            print(f"FAIL {name}")
+            traceback.print_exc()
+    print(f"{len(tests) - failed}/{len(tests)} passed")
+    return 1 if failed or not tests else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

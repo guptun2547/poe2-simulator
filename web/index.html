@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PoE2 Simulator</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>PoE2 Simulator</h1>
+  <p id="who" class="who"></p>
+  <button id="again" type="button" class="quiet" hidden>เปลี่ยนบิลด์</button>
+</header>
+
+<main>
+  <form id="import" class="import">
+    <label for="source">โค้ด PoB ของตัวละคร</label>
+    <textarea id="source" rows="7" spellcheck="false" autocomplete="off" placeholder="eNrtfVl34…"></textarea>
+    <div class="import-row">
+      <button type="submit" class="primary">ดู stat</button>
+      <p class="hint">แปะโค้ดทั้งหมด หรือใช้ลิงก์ poe.ninja/poe2/pob, pobb.in, maxroll, poe2db ก็ได้</p>
+    </div>
+  </form>
+  <p id="status" class="status" role="status"></p>
+
+  <div id="view" hidden>
+    <section id="headline" class="headline" aria-label="ค่าหลัก"></section>
+    <section id="notes" class="notes"></section>
+    <div class="columns">
+      <section class="stats" aria-label="Stat ตัวละคร">
+        <div id="changes" class="changes"></div>
+        <div id="stats"></div>
+      </section>
+      <section class="parts">
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" id="tab-items" aria-controls="items" aria-selected="true">ไอเทมและรูน</button>
+          <button type="button" role="tab" id="tab-skills" aria-controls="skills" aria-selected="false">สกิลและซัพพอร์ต</button>
+        </div>
+        <div id="items" role="tabpanel" aria-labelledby="tab-items"></div>
+        <div id="skills" role="tabpanel" aria-labelledby="tab-skills" hidden></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<dialog id="picker" aria-labelledby="picker-title">
+  <div class="dialog-head">
+    <h2 id="picker-title"></h2>
+    <button type="button" class="quiet" data-close>ปิด</button>
+  </div>
+  <input id="picker-search" type="search" autocomplete="off" aria-label="ค้นหา" placeholder="ค้นชื่อหรือผล เช่น regen, chaos">
+  <div id="picker-list" class="picker-list"></div>
+</dialog>
+
+<dialog id="paste" aria-labelledby="paste-title">
+  <form id="paste-form">
+    <div class="dialog-head">
+      <h2 id="paste-title"></h2>
+      <button type="button" class="quiet" data-close>ปิด</button>
+    </div>
+    <label for="paste-text">ข้อความไอเทมจากเกม (ชี้ไอเทมแล้วกด Ctrl+C)</label>
+    <textarea id="paste-text" rows="14" spellcheck="false" autocomplete="off"></textarea>
+    <button type="submit" class="primary">ลองใส่ชิ้นนี้</button>
+  </form>
+</dialog>
+</body>
+</html>
