@@ -9,8 +9,6 @@ let after = null;     // the same build with the changes, or null
 let run = 0;          // only the newest simulation may draw
 let timer = 0;
 let changes = emptyChanges();
-let assume = {};      // the fight as the user set it; what is missing keeps the engine's default
-let relight = 0;      // seconds between two Ignites, 0 when the fire never goes out
 
 function emptyChanges() { return { runes: {}, items: {}, gems: {} }; }
 
@@ -64,7 +62,6 @@ function say(text, isError = false) {
 }
 
 async function load(text) {
-  assume = {}; relight = 0;
   const mine = ++run;
   clearTimeout(timer);
   say("กำลังอ่านบิลด์…");
@@ -82,36 +79,17 @@ async function load(text) {
   }
 }
 
-// The same build and changes in another fight
-async function refight(patch) {
-  const wanted = { ...assume, ...patch };
-  for (const key of Object.keys(wanted)) if (wanted[key] === undefined) delete wanted[key];
-  const mine = ++run;
-  clearTimeout(timer);
-  say("กำลังจำลอง…");
-  try {
-    const data = await ask("/api/build", { source, assume: wanted });
-    if (mine !== run) return;
-    assume = wanted; base = data; after = null;
-    changed();
-  } catch (error) {
-    if (mine !== run) return;
-    say(error.message, true);
-    changed();
-  }
-}
-
 function changed() {
   drawParts();
   drawChanges();
   clearTimeout(timer);
   const mutations = toMutations();
   const mine = ++run;
-  if (!mutations) { after = null; if (!$("status").classList.contains("error")) say(""); draw(); return; }
+  if (!mutations) { after = null; say(""); draw(); return; }
   say("กำลังจำลอง…");
   timer = setTimeout(async () => {
     try {
-      const result = await ask("/api/whatif", { source, mutations, assume });
+      const result = await ask("/api/whatif", { source, mutations });
       if (mine !== run) return;
       if ((result.errors || []).length) {
         throw new Error(`เปลี่ยนแบบนี้ไม่ได้: ${result.errors.map((e) => e.replace(/^Failed to parse item for (.*)$/, (_, slot) => `อ่านข้อความไอเทมที่${slotLabel(slot)}ไม่ออก`)).join(", ")}`);
@@ -240,12 +218,11 @@ const METRICS = {
   CombinedDPS: ["DPS", "ดาเมจจากการตีและผลต่อเนื่องของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด"],
   TotalDPS: ["DPS จากการตี", "ดาเมจจากการตีของสกิลหลัก โดยใช้สกิลนี้ไม่หยุด"],
 };
-const ENEMIES = { Neutral: "ไม่หักค่าศัตรู (ใช้เทียบบิลด์)", None: "มอนสเตอร์ทั่วไป", Boss: "บอสแมพ", Pinnacle: "บอส Pinnacle", Uber: "บอส Uber" };
 const comboOf = (state) => ((state || {}).combos || [])[0];
 const isCombo = () => (base.state.primaryMetric || {}).name === "ComboIgniteDPS" && Boolean(comboOf(base.state));
 
 /* ---------- drawing ---------- */
-function draw() { drawHead(); drawFight(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
+function draw() { drawHead(); drawNotes(); drawChanges(); drawStats(); drawParts(); }
 
 // "Snipe: Icy Blast": a skill can have several parts and the figure counts only one of them
 function mainSource(pm) {
@@ -267,9 +244,7 @@ function drawHead() {
   add((METRICS[pm.name] || [])[0] || pm.name || "ดาเมจ", pm.value, after ? after.primaryMetric.value : pm.value, { percent: true }, mainSource(pm));
   if (isCombo()) {
     const c1 = comboOf(base.state), c2 = comboOf(now) || c1;
-    const average = (c) => c.ComboIgniteDPS * Math.min(1, c.EffectiveIgniteDuration / relight);
-    if (relight) add("เฉลี่ยต่อวินาที", average(c1), average(c2), { percent: true }, `จุดไฟทุก ${num(relight, 1)} วิ ไฟอยู่ได้ ${num(c2.EffectiveIgniteDuration, 1)} วิ`);
-    else add("รวมต่อการจุดไฟหนึ่งครั้ง", c1.TotalDamagePerIgnite, c2.TotalDamagePerIgnite, { percent: true }, `ถ้าไหม้ครบ ${num(c2.EffectiveIgniteDuration, 1)} วิ`);
+    add("รวมต่อการจุดไฟหนึ่งครั้ง", c1.TotalDamagePerIgnite, c2.TotalDamagePerIgnite, { percent: true }, `ถ้าไหม้ครบ ${num(c2.EffectiveIgniteDuration, 1)} วิ`);
   }
   const w1 = base.state.ws1, w2 = base.state.ws2, n1 = now.ws1, n2 = now.ws2, main = two ? [w2, n2] : [w1, n1];
   add("EHP", main[0].TotalEHP, main[1].TotalEHP, { percent: true }, two ? weaponName("Weapon 1 Swap") || "ชุด 2" : "");
@@ -283,31 +258,6 @@ function drawHead() {
   $("headline").replaceChildren(...figures);
 }
 
-function drawFight() {
-  const fight = base.fight || {}, fields = [], state = base.state;
-  const enemy = el("select", {}, Object.entries(ENEMIES).map(([value, label]) => el("option", { value, selected: value === fight.enemy }, label)));
-  enemy.addEventListener("change", () => refight({ enemy: enemy.value === "Neutral" ? undefined : enemy.value }));
-  fields.push(el("label", {}, "ศัตรู", enemy));
-  const most = Math.max(state.ws1.MaximumRage || 0, state.ws2.MaximumRage || 0);
-  if (most && fight.rage !== undefined) fields.push(numberField("Rage", Math.min(fight.rage, most), 0, most, (rage) => refight({ rage: rage === most ? undefined : rage })));
-  const check = (label, on, change) => {
-    const box = el("input", { type: "checkbox", checked: on });
-    box.addEventListener("change", () => change(box.checked));
-    fields.push(el("label", {}, box, label));
-  };
-  if (state.skills.some((s) => s.isCurse)) check("ศัตรูติดคำสาป", assume.curses !== false, (on) => refight({ curses: on ? undefined : false }));
-  if (fight.burning !== undefined) check("ศัตรูติดไฟอยู่ก่อน", fight.burning, (on) => refight({ burning: on ? undefined : false }));
-  if (state.skills.some((s) => s.statSets.some((x) => x.isMerging))) {
-    fields.push(numberField("เศษกระสุนโดน %", assume.fragments || 100, 10, 100, (value) => refight({ fragments: value === 100 ? undefined : value })));
-  }
-  if (isCombo()) {
-    const every = el("input", { type: "number", min: 0, max: 60, step: 0.5, value: relight || "", placeholder: "–", inputMode: "decimal" });
-    every.addEventListener("change", () => { relight = Math.min(60, Math.max(0, Number(every.value) || 0)); draw(); });
-    fields.push(el("label", {}, "จุดไฟใหม่ทุก (วิ)", every));
-  }
-  $("fight").replaceChildren(el("h2", {}, "สภาพการสู้"), ...fields);
-}
-
 function drawNotes() {
   const now = after || base.state, notes = [];
   // "[WS1] Dex 62/82" -> one line for each weapon set
@@ -317,7 +267,7 @@ function drawNotes() {
     if (set === "WS2" && !hasTwoSets()) continue;
     (short[set] = short[set] || []).push(rest.replace(/^(\w+) (-?\d+)\/(\d+)$/, "$1 มี $2 ต้องใช้ $3").replace(/^(Fire|Cold)Res/, "$1 res").replace(/^LightRes/, "Lightning res").replace(/^Spirit (-\d+)$/, "Spirit ขาด ($1)"));
   }
-  for (const [set, list] of Object.entries(short)) notes.push(el("p", { className: "note" }, `ค่าไม่พอ${hasTwoSets() ? set.replace("WS", " ชุด ") : ""}: ${list.join(", ")}`));
+  for (const [set, list] of Object.entries(short)) notes.push(el("p", { className: "note" }, `ค่าของตัวละครยังไม่พอ${hasTwoSets() ? set.replace("WS", " ชุด ") : ""}: ${list.join(", ")}`));
   for (const h of now.hazards || []) {
     const text = h.code === "BABY_IGNITE_HAZARD" ? `เสี่ยง Baby Ignite: ${h.skillName} โดนศัตรูแล้วมีโอกาสติดไฟเอง ${num(h.igniteChance, 1)}% ซึ่งจะไปแย่ง Ignite หลัก` : h.message;
     notes.push(el("p", { className: "note" }, text));
@@ -329,14 +279,15 @@ function drawNotes() {
   }
   const check = base.initMeta.exportCheck || {};
   if (check.different) {
-    notes.push(el("p", { className: "note" }, `ค่า ${check.different} จาก ${check.compared} ตัวไม่ตรงกับที่ PoB บันทึกมา: ${(check.mismatches || []).slice(0, 5).map((m) => `${m.stat} ${num(m.export, 1)} → ${num(m.engine, 1)}`).join(", ")}`));
+    const list = (check.mismatches || []).map((m) => `${m.stat} ${num(m.export, 1)} → ${num(m.engine, 1)}`).join(", ");
+    notes.push(el("details", { className: "note" }, el("summary", {}, `เลขของบิลด์นี้อาจคลาดเคลื่อน เพราะ ${check.different} จาก ${check.compared} ค่าไม่ตรงกับที่ PoB บันทึกไว้`), el("p", {}, `PoB → หน้านี้: ${list}`)));
   }
+  if (notes.length) notes.unshift(el("h2", {}, "ควรตรวจก่อนเชื่อตัวเลข"));
   const facts = [];
   if (check.compared && !check.different) facts.push(`ค่าทั้ง ${check.compared} ตัวที่ PoB บันทึกมาในโค้ดตรงกับที่คำนวณได้`);
   const metric = METRICS[(base.state.primaryMetric || {}).name];
   if (metric) facts.push(`${metric[0]} คือ${metric[1]}`);
-  if ((base.fight || {}).enemy === "Neutral") facts.push("ทุกบิลด์เจอเป้าเดียวกันที่ไม่มีความต้านทาน เกราะ หรือการหลบ และเปิดทุกอย่างของบิลด์เต็มที่ จึงใช้เทียบคร่าว ๆ ข้ามบิลด์ได้");
-  else facts.push(`หักความต้านทานของ${ENEMIES[(base.fight || {}).enemy] || "ศัตรู"} แล้ว`);
+  facts.push("คิดจากบิลด์อย่างเดียว ไม่หักความต้านทาน เกราะ หรือการหลบของศัตรู และเปิดทุกอย่างของบิลด์เต็มที่ ทุกบิลด์จึงใช้เกณฑ์เดียวกัน");
   const pm = base.state.primaryMetric || {};
   if (mainSource(pm) !== pm.skillName) facts.push(`${pm.skillName} มีหลายส่วน ตัวเลขหลักคือส่วนที่แรงสุดส่วนเดียว ถ้าส่วนนั้นมีเงื่อนไข เช่น ต้องแช่แข็งศัตรูก่อน เลขจะสูงกว่าที่ทำได้ต่อเนื่อง ดูส่วนอื่นได้ในแท็บสกิล`);
   const ticked = (base.profMeta || {}).exportedConditions || [];
@@ -346,14 +297,14 @@ function drawNotes() {
     facts.push(`ส่วนของน้ำมันยังไม่แน่นอน เกมเขียนว่า unscalable แต่ไม่บอกว่าไม่คูณกับอะไร ถ้า Ignite Magnitude ไม่คูณส่วนนี้ ดาเมจจะเหลือ ${num(c.ComboIgniteDPSOilUnscaled)}`);
   }
   const config = (base.profMeta || {}).appliedConfig || {};
-  if ((base.fight || {}).rage !== undefined && (base.state.ws1.MaximumRage || base.state.ws2.MaximumRage)) facts.push("Life regen หักเลือดที่สกิลอย่าง Berserk กินตาม Rage ที่ตั้งไว้แล้ว");
+  if (base.state.ws1.MaximumRage || base.state.ws2.MaximumRage) facts.push("Life regen หักเลือดที่สกิลอย่าง Berserk กินตอน Rage เต็มแล้ว");
   if (config.conditionEnemyInPresence) facts.push("ถือว่าศัตรูอยู่ในระยะ Presence");
   const locks = Object.entries((base.profMeta || {}).appliedSkillLocks || {}).filter(([, l]) => l.set1 !== l.set2);
   if (locks.length) facts.push(`เปิดเฉพาะชุดอาวุธ: ${locks.map(([name, l]) => `${name} (ชุด ${l.set1 ? 1 : 2})`).join(", ")}`);
   facts.push("ม็อดที่ขีดเส้นประใต้คือม็อดที่ PoB ไม่ได้นับ");
   if (base.state.skills.some((s) => s.statSets.some((x) => x.doubleMergingChance > 0))) facts.push("ยกเว้นโอกาส double ของสกิล Merging ซึ่งคิดรวมในดาเมจคอมโบแล้ว");
-  const wasOpen = $("notes").querySelector("details")?.open || false;
-  notes.push(el("details", { open: wasOpen }, el("summary", {}, "ตัวเลขนี้คิดจากอะไร"), el("ul", {}, facts.map((t) => el("li", {}, t)))));
+  const wasOpen = $("notes").querySelector("details.about")?.open || false;
+  notes.push(el("details", { className: "about", open: wasOpen }, el("summary", {}, "ตัวเลขนี้คิดจากอะไร"), el("ul", {}, facts.map((t) => el("li", {}, t)))));
   $("notes").replaceChildren(...notes);
 }
 

@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -146,53 +147,41 @@ def test_4_bad_input_and_other_sites() -> None:
     check("เอนจิน" in Page(pob_web.Simulator(engine=broken)).post("/api/build", good, 500)["error"], "an engine failure has no message")
 
 
-def test_5_fight_assumptions() -> None:
+def test_5_same_target_for_every_build() -> None:
     page, source = Page(), BUILD9.read_text(encoding="utf-8")
-    inspect = lambda assume, want=200: page.post("/api/build", {"source": source, "assume": assume}, want)
-    combo = lambda assume: inspect(assume)["state"]["combos"][0]
-    plain = page.post("/api/build", {"source": source})
-    usual = plain["state"]["combos"][0]
-    check(combo({}) == usual, "an empty fight differs from the default one")
-    check(plain["fight"]["enemy"] == "Neutral", f"default enemy: {plain['fight']}")
-    pinnacle = combo({"enemy": "Pinnacle"})
-    check(abs(usual["effMult"] - pinnacle["effMult"] - 0.5) < 0.001, "the neutral target still resists")
-    check(usual["setupFireAvg"] == pinnacle["setupFireAvg"], "the neutral target changes the build's own damage")
+
+    def combo(**options: Any) -> dict[str, Any]:
+        return run_pob_sim({"command": "summary", "xmlPath": str(BUILD9), "options": {"profile": "auto", **options}})["state"]["combos"][0]
 
     # The same build must score the same whatever enemy its owner had set in PoB
     owner = '<Input name="enemyIsBoss" string="Uber"/><Input name="enemyFireResist" number="75"/><Input name="multiplierRage" number="3"/>'
     config = re.search(r"<ConfigSet [^>]*?/?>", source)
     check(config is not None, "the fixture has no ConfigSet")
     tag = config.group(0)
-    body = tag[:-2] + f">{owner}</ConfigSet>" if tag.endswith("/>") else tag + owner
-    edited = page.post("/api/build", {"source": source.replace(tag, body, 1)})
-    check(edited["state"]["primaryMetric"] == plain["state"]["primaryMetric"], f"exported enemy settings leaked: {edited['state']['primaryMetric']}")
+    edited = source.replace(tag, tag[:-2] + f">{owner}</ConfigSet>" if tag.endswith("/>") else tag + owner, 1)
 
-    peak = usual["ComboIgniteDPS"]
-    uber, rage, bare, cold = (combo(a) for a in ({"enemy": "Uber"}, {"rage": 0}, {"curses": False}, {"burning": False}))
+    neutral = {"target": "neutral"}
+    with ThreadPoolExecutor(3) as pool:
+        jobs = [pool.submit(page.post, "/api/build", {"source": text}) for text in (source, edited)]
+        jobs += [pool.submit(combo, **o) for o in ({}, {"configInputs": {"enemyIsBoss": "Uber"}}, {**neutral, "configInputs": {"multiplierRage": 0}},
+                                                   {**neutral, "noCurses": True}, {**neutral, "fragmentsHitPct": 50})]
+        plain, other, pinnacle, uber, calm, bare, half = [job.result() for job in jobs]
+    usual = plain["state"]["combos"][0]
+    check(other["state"]["primaryMetric"] == plain["state"]["primaryMetric"], f"exported enemy settings leaked: {other['state']['primaryMetric']}")
+    check(abs(usual["effMult"] - pinnacle["effMult"] - 0.5) < 0.001, "the neutral target still resists")
+    check(usual["setupFireAvg"] == pinnacle["setupFireAvg"], "the neutral target changes the build's own damage")
     check(abs(uber["ComboIgniteDPS"] / pinnacle["ComboIgniteDPS"] - 0.3) < 0.001, "an Uber boss takes 70% less damage")
-    check(rage["ComboIgniteDPS"] < peak and bare["effMult"] < usual["effMult"], "Rage or the curse makes no difference")
-    check(cold["ComboIgniteDPS"] <= peak, "an enemy that does not burn yet takes more damage")
+    check(calm["ComboIgniteDPS"] < usual["ComboIgniteDPS"] and bare["effMult"] < usual["effMult"], "Rage or the curse makes no difference")
 
-    half = combo({"fragments": 50})
     check(abs(half["detonatorMergedFireAvg"] / usual["detonatorMergedFireAvg"] - 0.5) < 0.001, "half the fragments are not half the shot")
     check(half["oilUnscalableFire"] == usual["oilUnscalableFire"], "the oil depends on the fragments")
     check(half["EffectiveIgniteDuration"] < usual["EffectiveIgniteDuration"], "fewer fragments burn as long")
-    check(usual["ComboIgniteDPSOilUnscaled"] < peak, "the careful reading of the oil is not the lower one")
+    check(usual["ComboIgniteDPSOilUnscaled"] < usual["ComboIgniteDPS"], "the careful reading of the oil is not the lower one")
 
     shot = next(s for s in plain["state"]["skills"] if s["skillName"] == "Incendiary Shot")["statSets"][0]
-    check(0 < shot["Hideout"]["AverageHit"] < shot["AverageHit"], f"hideout figures: {shot['Hideout']}")
-
     low, high, mean = (shot["Hideout"][k] for k in ("MinHit", "MaxHit", "AverageHit"))
     check(low < mean < high and mean > (low + high) / 2, f"the hideout hit is lowered by hit chance: {shot['Hideout']}")
-
-    # A change is compared inside the same fight
-    mutations = {"setRunes": [{"slotName": "Helmet", "runes": ["None"]}]}
-    res = page.post("/api/whatif", {"source": source, "mutations": mutations, "assume": {"rage": 0}})
-    before = inspect({"rage": 0})["state"]["primaryMetric"]["value"]
-    check(abs(res["primaryMetric"]["value"] - res["dPrimaryMetric"] - before) < 1, "the change was compared with another fight")
-
-    for bad in ({"enemy": "Dragon"}, {"enemy": ["Uber"]}, {"rage": -1}, {"rage": "5"}, {"rage": True}, {"fragments": 0}, {"curses": 0}, {"typo": 1}, []):
-        inspect(bad, 400)
+    check(mean < shot["AverageHit"], "the hideout hit counts Rage or an enemy")
 
 
 def main() -> int:

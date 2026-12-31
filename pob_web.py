@@ -28,7 +28,8 @@ PAGES = {
 }
 MAX_BODY = 4 * 1024 * 1024
 ALLOWED_MUTATIONS = {"setRunes", "setGems", "replaceItems"}
-ENEMIES = {"Neutral", "None", "Boss", "Pinnacle", "Uber"}
+# Every build meets the same target, so that the page compares builds and nothing else
+OPTIONS = {"profile": "auto", "target": "neutral"}
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 
 
@@ -72,43 +73,6 @@ def check_mutations(mutations: Any) -> dict[str, Any]:
     return mutations
 
 
-def engine_options(assume: Any) -> dict[str, Any]:
-    """The fight the page assumes, as engine options. Without a chosen enemy every build meets the same neutral target."""
-    options: dict[str, Any] = {"profile": "auto", "target": "neutral"}
-    if assume is None:
-        return options
-    if not isinstance(assume, dict) or set(assume) - {"enemy", "rage", "curses", "burning", "fragments"}:
-        raise RequestError("สภาพการสู้ที่เลือกไม่ถูกต้อง")
-
-    def whole(key: str, low: int, high: int) -> int | None:
-        value = assume.get(key)
-        if value is not None and (type(value) is not int or not low <= value <= high):
-            raise RequestError(f"ค่า {key} ต้องเป็นจำนวนเต็ม {low} ถึง {high}")
-        return value
-
-    if any(type(assume.get(key, True)) is not bool for key in ("curses", "burning")):
-        raise RequestError("สภาพการสู้ที่เลือกไม่ถูกต้อง")
-    config: dict[str, Any] = {}
-    enemy, rage, fragments = assume.get("enemy"), whole("rage", 0, 200), whole("fragments", 1, 100)
-    if enemy is not None:
-        if not isinstance(enemy, str) or enemy not in ENEMIES:
-            raise RequestError("ไม่รู้จักศัตรูแบบนี้")
-        if enemy != "Neutral":
-            options["target"] = "boss"
-            config["enemyIsBoss"] = enemy
-    if rage is not None:
-        config["multiplierRage"] = rage
-    if assume.get("burning") is False:
-        config["conditionEnemyIgnited"] = False
-    if config:
-        options["configInputs"] = config
-    if assume.get("curses") is False:
-        options["noCurses"] = True
-    if fragments is not None:
-        options["fragmentsHitPct"] = fragments
-    return options
-
-
 class Simulator:
     """Runs the engine for the page and remembers recent answers."""
 
@@ -134,31 +98,29 @@ class Simulator:
     def _key(*parts: str) -> str:
         return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
-    def _run(self, xml: str, options: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    def _run(self, xml: str, job: dict[str, Any]) -> dict[str, Any]:
         with self.slots, tempfile.TemporaryDirectory(prefix="pob2web_") as tmp:
             path = Path(tmp) / "build.xml"
             path.write_text(xml, encoding="utf-8")
-            return self.engine({**job, "xmlPath": str(path), "options": options})
+            return self.engine({**job, "xmlPath": str(path), "options": dict(OPTIONS)})
 
     def _xml(self, source: str) -> str:
         return self._remember(self._key("xml", source), lambda: web_build_xml(source))
 
-    def build(self, source: str, assume: Any = None) -> dict[str, Any]:
-        options = engine_options(assume)
+    def build(self, source: str) -> dict[str, Any]:
         xml = self._xml(source)
-        key = self._key("inspect", xml, json.dumps(options, sort_keys=True))
-        return self._remember(key, lambda: self._run(xml, options, {"command": "inspect"}))
+        return self._remember(self._key("inspect", xml), lambda: self._run(xml, {"command": "inspect"}))
 
-    def whatif(self, source: str, mutations: Any, assume: Any = None) -> dict[str, Any]:
-        mutations, options = check_mutations(mutations), engine_options(assume)
+    def whatif(self, source: str, mutations: Any) -> dict[str, Any]:
+        mutations = check_mutations(mutations)
         xml = self._xml(source)
 
         def make() -> dict[str, Any]:
             scenario = {"name": "web", "mutations": mutations}
-            out = self._run(xml, options, {"command": "whatif", "fullState": True, "scenarios": [scenario]})
+            out = self._run(xml, {"command": "whatif", "fullState": True, "scenarios": [scenario]})
             return out["scenarios"][0]
 
-        return self._remember(self._key("whatif", xml, json.dumps([mutations, options], sort_keys=True)), make)
+        return self._remember(self._key("whatif", xml, json.dumps(mutations, sort_keys=True)), make)
 
 
 def make_handler(sim: Simulator) -> type[BaseHTTPRequestHandler]:
@@ -213,9 +175,9 @@ def make_handler(sim: Simulator) -> type[BaseHTTPRequestHandler]:
                 if not isinstance(source, str):
                     raise RequestError("ยังไม่ได้แปะโค้ด PoB")
                 if self.path == "/api/build":
-                    self._json(200, sim.build(source, body.get("assume")))
+                    self._json(200, sim.build(source))
                 elif self.path == "/api/whatif":
-                    self._json(200, sim.whatif(source, body.get("mutations"), body.get("assume")))
+                    self._json(200, sim.whatif(source, body.get("mutations")))
                 else:
                     self._json(404, {"error": "not found"})
             except RequestError as exc:

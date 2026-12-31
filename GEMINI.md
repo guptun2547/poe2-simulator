@@ -76,7 +76,7 @@
 - **Reading results**:
   - `0%` in `tree` / `supports` only means no effect on the primary metric or EHP. Cooldown, AoE, extra projectiles, movement and immunities are **not** scored — never recommend refunding them on that basis alone.
   - `ComboIgniteDPS` is a model for comparing setups, not an in-game DPS reading.
-  - It is the burn per second of ONE Ignite while it burns, at full Rage, cursed Pinnacle boss, every fragment hitting. Change that with the engine options `configInputs` (`enemyIsBoss`, `multiplierRage`, `conditionEnemyIgnited`), `noCurses` and `fragmentsHitPct`, or with the fight settings on the web page.
+  - It is the burn per second of ONE Ignite while it burns, at full Rage, cursed Pinnacle boss, every fragment hitting. Change that with the engine options `configInputs` (`enemyIsBoss`, `multiplierRage`, `conditionEnemyIgnited`), `noCurses` and `fragmentsHitPct`. The web page has no such settings on purpose: the user wants figures from the build alone.
   - To compare builds or archetypes use the neutral target (`--target neutral`, option `target`, the web page's default): no enemy resistance, armour or evasion, full Rage, and the owner's enemy settings ignored. The command line otherwise keeps the Pinnacle boss, so never put a number from one next to a number from the other.
   - Unconfirmed: whether Ignite magnitude multiplies the oil's "unscalable" part. `ComboIgniteDPS` assumes yes, `ComboIgniteDPSOilUnscaled` assumes no. Only an in-game measurement can settle it.
   - `Hideout` on a skill's statSet (command `inspect`) holds figures meant to be compared with the game's own skill window: buffs on, no Rage, no enemy, one fragment. Not yet compared with the game.
