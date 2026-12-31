@@ -7,7 +7,7 @@
 
 ## 1. Active Build Identity & Reference Guide (Conquerors of Wraeclast) — Gemling Oil Grenade Ignite ONLY
 - **Build**: Gemling Legionnaire — **Oil Grenade (`Redemption`, WS1) + Incendiary Shot (`Gale Core`, WS2) Ignite**
-- **Reference builds**: the library in `guides/`, managed with [pob_guides.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_guides.py). **No single build is the standard**: before recommending a direction, run `compare` and say how many of the comparable builds make that choice.
+- **Reference builds**: the library in `guides/`, managed with [pob_guides.py](pob_guides.py). **No single build is the standard**: before recommending a direction, run `compare` and say how many of the comparable builds make that choice.
   - `https://poe.ninja/poe2/pob/2fb89` (Redviles) is **one entry** in that library, not the target to copy. With fewer than 3 comparable builds, say so instead of calling something a trend.
 - **Background reading (Redviles, one player's view)**:
   - Build Guide: `https://youtu.be/I4kodonjdi0`
@@ -63,14 +63,14 @@
 ---
 
 ## 3. Token-Efficient Simulation CLI Workflow (MANDATORY — every build)
-- **ALWAYS use the unified simulation CLI** ([pob_sim.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_sim.py) backed by [pob_core.lua](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_core.lua)) instead of writing ad-hoc inline `luajit` scripts or negative `customMods` hacks:
+- **ALWAYS use the unified simulation CLI** ([pob_sim.py](pob_sim.py) backed by [pob_core.lua](pob_core.lua)) instead of writing ad-hoc inline `luajit` scripts or negative `customMods` hacks:
   - `python3 pob_sim.py summary <build>`: Full dual-weapon-set (`WS1` & `WS2`) summary, combo breakdown (`ComboIgniteDPS`, `EffectiveIgniteDuration`, `SkillType.Merging`), all `statSets`, support gem colors, and `BABY_IGNITE_HAZARD` / break warnings.
   - `python3 pob_sim.py diff <old> <new>`: Build diff + isolated per-change causal attribution (`Item`, `Jewel`, `Skill`, `Tree`).
   - `python3 pob_sim.py whatif <build> [--spec <scenarios.json> | inline flags]`: Clean real-object simulations (`replaceItems`, `setRunes`, `setCatalyst`, `setAnoint`, `setGems`, `setTree`) — **zero `customMods` item-replacement hacks**.
   - `python3 pob_sim.py supports <build> [--skill "<Name>"]`: Marginal support contribution + 1-for-1 swaps (including same-family Tier I/II/III swaps).
   - `python3 pob_sim.py tree <build>`: `allocMode`-aware (`Main`/`WS1`/`WS2`) + `From Nothing` passive optimizer and connectivity-verified refunds.
-- Use [pob_advisor.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_advisor.py) for a full build audit (`--no-trade` for offline; without it, it also runs the trade search below).
-- [pob_web.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_web.py): the same engine as a web page for the user (`python3 pob_web.py`, local only). Paste a PoB code or share link, read the stats of both weapon sets, try runes, supports, gem levels and pasted items. Page files are in `web/`. It offers only runes that fit the item and supports that fit the skill, and warns when a rune is used more often than the game allows.
+- Use [pob_advisor.py](pob_advisor.py) for a full build audit (`--no-trade` for offline; without it, it also runs the trade search below).
+- [pob_web.py](pob_web.py): the same engine as a web page for the user (`python3 pob_web.py`, local only). Paste a PoB code or share link, read the stats of both weapon sets, try runes, supports, gem levels and pasted items. Page files are in `web/`. The page is English with a Thai switch: write every new text as a `tr(en, th)` or `both(en, th)` pair. The hosted copy (`vercel.json`, `api/*.py`) gives the same answers from `pob_web.answer`; `setup_engine.py` fetches the pinned PoB version. It offers only runes that fit the item and supports that fit the skill, and warns when a rune is used more often than the game allows.
 - After any change run all: `python3 tests/verify_engine.py` (~35s), `python3 tests/verify_trade.py` (~10s, offline) and `python3 tests/verify_web.py` (~20s). Pass a name such as `test_2` to run one. Fixtures live in `tests/fixtures/`.
 - `whatif` **fails** (exit 1, `ERROR`) when a gem, node, slot or anoint does not exist, and says `CHECK WARNING` for more than 5 supports, extra passive points or mods PoB does not count. Never report such a row as a result.
 - **Reading results**:
@@ -85,9 +85,9 @@
   - `Hideout` on a skill's statSet (command `inspect`) holds figures meant to be compared with the game's own skill window: buffs on, no Rage, no enemy, one fragment. Not yet compared with the game.
   - When sweeping one build in Lua, pass `metricRef = baseState.primaryMetric` to `evaluateBuildState` so every delta compares the same metric of the same skill.
 
-## 4. Trade Search ([pob_trade.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_trade.py)) — every build
+## 4. Trade Search ([pob_trade.py](pob_trade.py)) — every build
 - `python3 pob_trade.py <build> --budget "2 div" [--slots Ring,Gloves] [--require "Boots: movement speed >= 30"] [--mode dps|balanced|tank] [--config my_trade.json]`
-- Settings per slot (budget, required / excluded / any-of stats, weights, rarity, base, item level, corrupted, listing age): copy [trade_config.example.json](file:///Users/saksornyoothong-in/Documents/path-of-exiles/trade_config.example.json). Unknown names are errors, never ignored. Find stat names with `--find-stat "words"`; preview the queries with `--dry-run`; re-rank the last search with `--reuse`.
+- Settings per slot (budget, required / excluded / any-of stats, weights, rarity, base, item level, corrupted, listing age): copy [trade_config.example.json](trade_config.example.json). Unknown names are errors, never ignored. Find stat names with `--find-stat "words"`; preview the queries with `--dry-run`; re-rank the last search with `--reuse`.
 - **How it searches**: a `ladder` per slot. First it demands what the build would lose (resistances, attributes), then one very strong mod, then three, then two good ones, and moves the minimum values until at most 40 listings are left, which are all read and simulated. Damage and EHP have separate steps. It is not a proof that nothing better exists.
 - **Hazardous mods** (such as flat fire on a build whose setup skill can ignite) are tested in the engine and left out of the normal searches. When a support swap would remove the hazard, a separate `paired` search looks for them. Turn this off with `"avoidHazards": false`.
 - **Reading the report**: "Fits as is" can be bought and worn. "Fits together with a support swap" needs the named swap as well; quote **Item adds**, not the combined number, as the value of the purchase, because the swap itself is free. "Big gain, big cost" loses more than `maxLoss` (default 10%): show it with both numbers and let the user decide. Never summarise those as "nothing better found".
@@ -100,7 +100,7 @@
 - The site limits searches per IP, so the tool keeps to 30 requests per 5 minutes and 20 searches per 10 minutes, and waits in between: count on about 10 minutes per slot. If the site orders a pause of up to 11 minutes, the run waits it out and goes on. The best two items of a slot get their links checked before the next slot is searched. Name only the slots you need. If the report says `NOT SEARCHED`, that slot has **no result**: say so and run it again later with `--slots`. Do not work around the limit.
 - Without a login a query holds about 4 weighted stats. The user may set `POESESSID` in their own shell for bigger queries; never ask for it in chat, print it or write it to a file.
 
-## 5. Build Library ([pob_guides.py](file:///Users/saksornyoothong-in/Documents/path-of-exiles/pob_guides.py)) — every build
+## 5. Build Library ([pob_guides.py](pob_guides.py)) — every build
 - `add <link> <link> ...` or `add --from-file links.txt` (one `<source> | <label>` per line): poe.ninja/poe2/pob, pobb.in, maxroll and poe2db links, PoB codes or files. A poe.ninja **character page** cannot be fetched by script: export the PoB from the page and use that link or code.
 - `list`, `remove <id>`, `compare <build> [--simulate]`: what most builds share, where they split, what only yours has, and what their choices do on your build.
 - Each build keeps its author's enemy and buff settings, so compare choices first and DPS numbers only roughly.

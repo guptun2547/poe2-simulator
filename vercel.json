@@ -1,0 +1,25 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "python3 setup_engine.py --luajit",
+  "outputDirectory": "web",
+  "regions": ["sin1"],
+  "functions": {
+    "api/*.py": {
+      "maxDuration": 60,
+      "includeFiles": "{*.lua,shims/**,vendor/luajit/**,vendor/PathOfBuilding-PoE2/{LICENSE.md,runtime/lua/**,src/**}}",
+      "excludeFiles": "{vendor/luajit-src/**,vendor/PathOfBuilding-PoE2/.git/**,tests/**,guides/**,output/**,web/**}"
+    }
+  },
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Content-Security-Policy", "value": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "no-referrer" }
+      ]
+    }
+  ]
+}

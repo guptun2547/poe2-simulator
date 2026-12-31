@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Checks of the local web page's server. Runs the real engine; never contacts another site."""
+"""Checks of the web page's server, local and hosted. Runs the real engine; never contacts another site."""
 
 from __future__ import annotations
 
 import base64
 import http.client
+import importlib.util
 import json
 import re
 import sys
@@ -13,6 +14,7 @@ import time
 import traceback
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -39,8 +41,8 @@ def pob_code(xml: str) -> str:
 class Page:
     """What the browser does: plain HTTP to the local server."""
 
-    def __init__(self, sim: pob_web.Simulator | None = None) -> None:
-        self.server = pob_web.make_server(0, sim)
+    def __init__(self, sim: pob_web.Simulator | None = None, server: Any = None) -> None:
+        self.server = server or pob_web.make_server(0, sim)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -144,7 +146,16 @@ def test_4_bad_input_and_other_sites() -> None:
     def broken(job: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("engine stopped")
 
-    check("เอนจิน" in Page(pob_web.Simulator(engine=broken)).post("/api/build", good, 500)["error"], "an engine failure has no message")
+    failure = Page(pob_web.Simulator(engine=broken)).post("/api/build", good, 500)
+    check("engine" in failure["error"] and failure["code"] == "engine", "an engine failure has no message")
+
+    bomb = base64.b64encode(zlib.compress(b"<PathOfBuilding2>" + b" " * (64 * 1024 * 1024), 9)).decode("ascii")
+    check(page.post("/api/build", {"source": bomb}, 400)["code"] == "bad_code", "a small code that unpacks to 64 MB was accepted")
+    xml = BUILD9.read_text(encoding="utf-8")
+    for version in ("0_0", "../1_0", "9_9"):
+        old = re.sub(r'treeVersion="[^"]*"', f'treeVersion="{version}"', xml)
+        check(page.post("/api/build", {"source": old}, 400)["code"] == "old_tree", f"accepted passive tree {version}")
+    check(len(calls) == 1, "the engine ran for a build it has no data for")
 
 
 def test_5_same_target_for_every_build() -> None:
@@ -224,6 +235,52 @@ def test_6_reload_bonus_and_uncounted_list() -> None:
     check(cold["state"]["combos"][0]["heatIgnitePct"] == 0, "a disabled Rapid Shot still gives Heat")
     shots = [next(x for x in b["state"]["skills"] if x["skillName"] == "Incendiary Shot")["statSets"][0]["Hideout"] for b in (off, heated)]
     check(shots[0] == shots[1], "Heat changed the figures meant for the game's skill window")
+
+
+def test_7_hosted_functions() -> None:
+    """The files Vercel runs give the same answers as the local page."""
+    def hosted(name: str) -> Page:
+        spec = importlib.util.spec_from_file_location(f"api_{name}", ROOT_DIR / "api" / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return Page(server=ThreadingHTTPServer(("127.0.0.1", 0), module.handler))
+
+    source = {"source": pob_code(BUILD9.read_text(encoding="utf-8"))}
+    change = {**source, "mutations": {"setRunes": [{"slotName": "Helmet", "runes": ["None", "None"]}]}}
+    local, build, whatif = Page(), hosted("build"), hosted("whatif")
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(p.post, path, body) for p, path, body in
+                ((local, "/api/build", source), (build, "/api/build", source), (local, "/api/whatif", change), (whatif, "/api/whatif", change))]
+        a, b, c, d = [job.result() for job in jobs]
+    check(a["state"]["primaryMetric"] == b["state"]["primaryMetric"] and a["items"] == b["items"], "the hosted build differs from the local one")
+    check(c["primaryMetric"] == d["primaryMetric"] and c["ws2Life"] == d["ws2Life"], "the hosted change differs from the local one")
+
+    own = f"127.0.0.1:{build.port}"
+    status, _ = build.call("POST", "/api/build", {"source": ""}, {"Origin": f"https://{own}"})
+    check(status == 400, f"the page of the same site was refused: {status}")
+    for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Content-Type": "text/plain"}):
+        check(build.call("POST", "/api/build", {"source": ""}, headers)[0] == 403, f"accepted a request with {headers}")
+    config = json.loads((ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
+    hosted_csp = next(h["value"] for h in config["headers"][0]["headers"] if h["key"] == "Content-Security-Policy")
+    check(hosted_csp == pob_web.CSP, "the hosted page has other security rules than the local one")
+
+
+def test_8_both_languages() -> None:
+    """Every text of the page exists in English and Thai; the default is English."""
+    thai = re.compile(r"[\u0e00-\u0e7f]")
+    page = (ROOT_DIR / "web" / "index.html").read_text(encoding="utf-8")
+    left = re.sub(r'data-th(-[a-z-]+)?="[^"]*"|<button [^>]*data-lang="th".*?</button>|aria-label="Language / ภาษา"', "", page)
+    check(not thai.search(left), f"Thai text without an English one: {[l for l in left.splitlines() if thai.search(l)]}")
+    for tag, text in re.findall(r"<(?:button|label|p)\b([^>]*)>([^<]+)<", page):
+        check("data-th=" in tag or "data-lang=" in tag, f"no Thai version of {text.strip()!r}")
+
+    script = (ROOT_DIR / "web" / "app.js").read_text(encoding="utf-8")
+    server = (ROOT_DIR / "pob_web.py").read_text(encoding="utf-8")
+    codes = set(re.findall(r'RequestError\(\s*"(\w+)"', server)) | set(re.findall(r'"code": "(\w+)"', server))
+    table = script[script.index("const SERVER_ERRORS_TH"):script.index("async function ask")]
+    known = set(re.findall(r"^  (\w+): \(", table, re.M))
+    check(codes == known, f"server messages without a Thai version: {codes - known}; never sent: {known - codes}")
+    check(not thai.search(server), "the server answers in Thai")
 
 
 def main() -> int:

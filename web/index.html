@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="th">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PoE2 Simulator</title>
+<meta name="description" content="Paste a Path of Building code for Path of Exile 2, read the stats of both weapon sets and try runes, supports and items.">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
@@ -12,32 +13,36 @@
 <header class="top">
   <h1>PoE2 Simulator</h1>
   <p id="who" class="who"></p>
-  <button id="again" type="button" class="quiet" hidden>เปลี่ยนบิลด์</button>
+  <button id="again" type="button" class="quiet" data-th="เปลี่ยนบิลด์" hidden>Change build</button>
+  <div class="langs" role="group" aria-label="Language / ภาษา">
+    <button type="button" data-lang="en" lang="en" aria-pressed="true">English</button>
+    <button type="button" data-lang="th" lang="th" aria-pressed="false">ไทย</button>
+  </div>
 </header>
 
 <main>
   <form id="import" class="import">
-    <label for="source">โค้ด PoB ของตัวละคร</label>
+    <label for="source" data-th="โค้ด PoB ของตัวละคร">PoB code of your character</label>
     <textarea id="source" rows="7" spellcheck="false" autocomplete="off" placeholder="eNrtfVl34…"></textarea>
     <div class="import-row">
-      <button type="submit" class="primary">ดู stat</button>
-      <p class="hint">แปะโค้ดทั้งหมด หรือใช้ลิงก์ poe.ninja/poe2/pob, pobb.in, maxroll, poe2db ก็ได้</p>
+      <button type="submit" class="primary" data-th="ดู stat">Show stats</button>
+      <p class="hint" data-th="แปะโค้ดทั้งหมด หรือใช้ลิงก์ poe.ninja/poe2/pob, pobb.in, maxroll, poe2db ก็ได้ รองรับบิลด์ตั้งแต่แพตช์ 1.0">Paste the whole code, or a link from poe.ninja/poe2/pob, pobb.in, maxroll or poe2db. Builds from patch 1.0 onwards.</p>
     </div>
   </form>
   <p id="status" class="status" role="status"></p>
 
   <div id="view" hidden>
-    <section id="headline" class="headline" aria-label="ค่าหลัก"></section>
+    <section id="headline" class="headline" aria-label="Main figures" data-th-aria-label="ค่าหลัก"></section>
     <section id="notes" class="notes"></section>
     <div class="columns">
-      <section class="stats" aria-label="Stat ตัวละคร">
+      <section class="stats" aria-label="Character stats" data-th-aria-label="Stat ตัวละคร">
         <div id="changes" class="changes"></div>
         <div id="stats"></div>
       </section>
       <section class="parts">
         <div class="tabs" role="tablist">
-          <button type="button" role="tab" id="tab-items" aria-controls="items" aria-selected="true">ไอเทมและรูน</button>
-          <button type="button" role="tab" id="tab-skills" aria-controls="skills" aria-selected="false">สกิลและซัพพอร์ต</button>
+          <button type="button" role="tab" id="tab-items" aria-controls="items" aria-selected="true" data-th="ไอเทมและรูน">Items and runes</button>
+          <button type="button" role="tab" id="tab-skills" aria-controls="skills" aria-selected="false" data-th="สกิลและซัพพอร์ต">Skills and supports</button>
         </div>
         <div id="items" role="tabpanel" aria-labelledby="tab-items"></div>
         <div id="skills" role="tabpanel" aria-labelledby="tab-skills" hidden></div>
@@ -49,9 +54,9 @@
 <dialog id="picker" aria-labelledby="picker-title">
   <div class="dialog-head">
     <h2 id="picker-title"></h2>
-    <button type="button" class="quiet" data-close>ปิด</button>
+    <button type="button" class="quiet" data-close data-th="ปิด">Close</button>
   </div>
-  <input id="picker-search" type="search" autocomplete="off" aria-label="ค้นหา" placeholder="ค้นชื่อหรือผล เช่น regen, chaos">
+  <input id="picker-search" type="search" autocomplete="off" aria-label="Search" data-th-aria-label="ค้นหา" placeholder="Search a name or effect, such as regen or chaos" data-th-placeholder="ค้นชื่อหรือผล เช่น regen, chaos">
   <div id="picker-list" class="picker-list"></div>
 </dialog>
 
@@ -59,11 +64,11 @@
   <form id="paste-form">
     <div class="dialog-head">
       <h2 id="paste-title"></h2>
-      <button type="button" class="quiet" data-close>ปิด</button>
+      <button type="button" class="quiet" data-close data-th="ปิด">Close</button>
     </div>
-    <label for="paste-text">ข้อความไอเทมจากเกม (ชี้ไอเทมแล้วกด Ctrl+C)</label>
+    <label for="paste-text" data-th="ข้อความไอเทมจากเกม (ชี้ไอเทมแล้วกด Ctrl+C)">Item text from the game (point at the item and press Ctrl+C)</label>
     <textarea id="paste-text" rows="14" spellcheck="false" autocomplete="off"></textarea>
-    <button type="submit" class="primary">ลองใส่ชิ้นนี้</button>
+    <button type="submit" class="primary" data-th="ลองใส่ชิ้นนี้">Try this item</button>
   </form>
 </dialog>
 </body>

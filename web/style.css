@@ -32,6 +32,10 @@ button { cursor: pointer; }
 }
 .top h1 { font-size: 18px; font-weight: 700; }
 .who { flex: 1; min-width: 0; color: var(--soft); }
+.langs { display: flex; gap: 2px; }
+.langs button { border: 0; border-radius: 6px; padding: 4px 10px; background: transparent; color: var(--soft); }
+.langs button:hover { color: var(--text); }
+.langs button[aria-pressed="true"] { background: var(--accent-bg); color: var(--text); font-weight: 600; }
 main { max-width: 1440px; margin: 0 auto; padding: 24px; }
 
 .primary { border: 0; border-radius: 6px; padding: 9px 22px; background: var(--accent); color: var(--on-accent); font-weight: 700; }

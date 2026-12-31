@@ -21,7 +21,9 @@ POB_SRC_DIR = ROOT_DIR / "vendor" / "PathOfBuilding-PoE2" / "src"
 SHIMS_DIR = ROOT_DIR / "shims"
 CACHE_DIR = ROOT_DIR / "output" / "cache"
 USER_AGENT = "pob2-advisor/2.0"
-ENGINE_TIMEOUT_S = 600
+ENGINE_TIMEOUT_S = float(os.environ.get("POB_ENGINE_TIMEOUT") or 600)
+BUNDLED_LUAJIT = ROOT_DIR / "vendor" / "luajit" / "luajit"  # made by setup_engine.py --luajit
+MAX_XML_BYTES = 8 * 1024 * 1024  # exports are about 60 KB; a small code can unpack to gigabytes
 
 # Share links that serve the raw PoB code (same sites and paths as PoB's own import, see Modules/BuildSiteTools.lua)
 SHARE_SITES = [
@@ -49,7 +51,11 @@ def decode_pob_code(code: str) -> str:
     cleaned = re.sub(r"\s+", "", code).replace("-", "+").replace("_", "/")
     cleaned += "=" * ((4 - len(cleaned) % 4) % 4)
     try:
-        return zlib.decompress(base64.b64decode(cleaned)).decode("utf-8")
+        unpacker = zlib.decompressobj()
+        xml = unpacker.decompress(base64.b64decode(cleaned), MAX_XML_BYTES)
+        if not unpacker.eof:
+            raise ValueError("cut short or far too large")
+        return xml.decode("utf-8")
     except (binascii.Error, zlib.error, ValueError) as exc:
         raise BuildImportError("This is not a valid PoB code (copy the whole export code or a share link)") from exc
 
@@ -62,7 +68,7 @@ def read_build_xml(source: str) -> str:
         req = urllib.request.Request(remote, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
-                text = resp.read().decode("utf-8").strip()
+                text = resp.read(MAX_XML_BYTES).decode("utf-8").strip()
         except urllib.error.HTTPError as exc:
             hint = "the build was deleted or the link is mistyped" if exc.code == 404 else "the site refused the download"
             raise BuildImportError(f"{s}: HTTP {exc.code}, {hint}") from exc
@@ -93,16 +99,16 @@ def load_build_xml(source: str, xml_out_path: Path) -> str:
 
 
 def find_luajit() -> str:
-    for cand in (os.environ.get("LUAJIT"), shutil.which("luajit"), "/opt/homebrew/bin/luajit", "/usr/local/bin/luajit"):
+    for cand in (os.environ.get("LUAJIT"), str(BUNDLED_LUAJIT), shutil.which("luajit"), "/opt/homebrew/bin/luajit", "/usr/local/bin/luajit"):
         if cand and Path(cand).exists():
             return cand
-    raise RuntimeError("luajit not found: install it (brew install luajit) or set the LUAJIT environment variable")
+    raise RuntimeError("luajit not found: install it (brew install luajit), run setup_engine.py --luajit, or set the LUAJIT environment variable")
 
 
 def run_engine(script: str, *args: Path | str, timeout: float = ENGINE_TIMEOUT_S) -> str:
     """Run one of the engine's Lua entry points inside the vendored PoB2 and return its stdout."""
     if not POB_SRC_DIR.is_dir():
-        raise RuntimeError(f"PoB2 source not found at {POB_SRC_DIR}")
+        raise RuntimeError(f"PoB2 source not found at {POB_SRC_DIR}: run python3 setup_engine.py")
     env = os.environ.copy()
     env["LUA_PATH"] = ";".join([str(SHIMS_DIR / "?.lua"), "../runtime/lua/?.lua", "../runtime/lua/?/init.lua", "./?.lua"])
     cmd = [find_luajit(), str(ROOT_DIR / script), *(str(a) for a in args)]

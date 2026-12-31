@@ -7,8 +7,8 @@ import pathlib
 import subprocess
 import sys
 
-SRC_DIR = pathlib.Path(__file__).resolve().parent.parent / "vendor" / "PathOfBuilding-PoE2" / "src"
-LUAJIT_BIN = "/opt/homebrew/bin/luajit"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from pob_common import POB_SRC_DIR as SRC_DIR, find_luajit
 
 PATCHES: dict[str, list[tuple[str, str]]] = {
     "Classes/CompareBuySimilar.lua": [
@@ -287,12 +287,11 @@ def apply_patches() -> int:
             print(f"[OK] {rel_path} (already clean)")
 
     all_lua = sorted(SRC_DIR.rglob("*.lua"))
-    failed = []
-    for p in all_lua:
-        res = subprocess.run([LUAJIT_BIN, "-b", str(p), "/dev/null"], capture_output=True, text=True)
-        if res.returncode != 0:
-            failed.append((str(p.relative_to(SRC_DIR)), res.stderr.strip()))
-    print(f"Bytecode check: {len(all_lua) - len(failed)}/{len(all_lua)} files passed luajit -b")
+    # Compile every file in one go; nothing in them runs
+    compile_all = 'for name in io.lines() do local ok, err = loadfile(name); if not ok then print(name .. "\\t" .. err) end end'
+    res = subprocess.run([find_luajit(), "-e", compile_all], input="\n".join(str(p) for p in all_lua) + "\n", capture_output=True, text=True, check=True)
+    failed = [tuple(line.split("\t", 1)) for line in res.stdout.splitlines()]
+    print(f"Bytecode check: {len(all_lua) - len(failed)}/{len(all_lua)} files compile")
     if failed:
         for f, err in failed:
             print(f"  [FAIL] {f}: {err}")
